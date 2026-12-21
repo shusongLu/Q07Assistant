@@ -3,47 +3,41 @@ package com.lushu.plugin;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.PixelFormat;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.util.Log;
-import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
-import android.widget.LinearLayout;
-import android.widget.TextView;
 
-/**
- * 悬浮数据面板（与 carapp 同款）：
- *  - 6 行数据，第一行大号功率/充放电状态；
- *  - 可拖动（编辑模式下），位置持久化；
- *  - 可同时投到副驾屏（aux）。
- */
 public class FloatingPanel {
 
     private static final String TAG = "Q07Plugin";
 
     /** carapp 的默认布局（2560×1600 屏）。 */
-    public static final int DEF_X = 470, DEF_Y = 170, DEF_W = 1040, DEF_H = 560;
+    public static final int DEF_X = 470, DEF_Y = 170;
 
     private final Context ctx;
     private final SharedPreferences sp;
     private WindowManager wm;
 
-    private LinearLayout root;
-    private TextView[] lines;
+    private EnergyStrip root;
     private WindowManager.LayoutParams lp;
     private boolean added;
     private boolean editMode;
-    private float alpha = 0.9f;
+    private float alpha;
 
-    private LinearLayout auxRoot;
-    private TextView[] auxLines;
+    private EnergyStrip auxRoot;
     private WindowManager auxWm;
 
-    private int panelX, panelY, panelW, panelH;
+    private int panelX, panelY;
+    private volatile StripOptions options;
+    private final float[] data = new float[StripOptions.Item.values().length];
+
+
+    boolean needs(StripOptions.Item item) {
+        return options.enabled(item);
+    }
 
     public FloatingPanel(Context ctx, SharedPreferences sp) {
         this.ctx = ctx;
@@ -53,58 +47,16 @@ public class FloatingPanel {
     }
 
     public void reloadLayout() {
-        int screenW = 2560;
-        try {
-            android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
-            wm.getDefaultDisplay().getRealMetrics(dm);
-            screenW = dm.widthPixels;
-        } catch (Throwable ignored) {
-        }
-        panelW = sp.getInt("panelW", Math.min(DEF_W, screenW));
-        panelH = sp.getInt("panelH", DEF_H);
+        options = new StripOptions(sp);
         panelX = sp.getInt("panelX", DEF_X);
         panelY = sp.getInt("panelY", DEF_Y);
-        alpha = sp.getInt("alpha", 90) / 100f;
+        alpha = sp.getInt("alpha", 75) / 100f;
     }
 
-    private int dp(float v) {
-        return (int) (v * ctx.getResources().getDisplayMetrics().density + 0.5f);
-    }
-
-    private GradientDrawable border(int fill, int stroke, float radius) {
-        GradientDrawable d = new GradientDrawable();
-        d.setColor(fill);
-        if (stroke != 0) d.setStroke(dp(2), stroke);
-        d.setCornerRadius(dp(radius));
-        return d;
-    }
-
-    /** 建 6 行文本，字号按面板高度算（和 carapp 一样）。 */
-    private LinearLayout buildBox(Context c) {
-        LinearLayout box = new LinearLayout(c);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackgroundColor(0xE60A0E12);
-        box.setPadding(dp(44), dp(26), dp(44), dp(26));
-
-        float base = Math.max(10f, Math.min(40f, panelH / 19f));
-        float[] sizes = {base * 2.6f, base * 0.8f, base, base, base, base * 0.52f};
-        TextView[] tvs = new TextView[sizes.length];
-        for (int i = 0; i < sizes.length; i++) {
-            TextView t = new TextView(c);
-            t.setTextSize(sizes[i]);
-            t.setTextColor(0xFFE6EDF3);
-            t.setTypeface(i == 0 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            t.setSingleLine(false);
-            box.addView(t);
-            tvs[i] = t;
-        }
-        box.setTag(tvs);
-        return box;
-    }
-
-    private TextView[] linesOf(LinearLayout box) {
-        Object o = box.getTag();
-        return o instanceof TextView[] ? (TextView[]) o : null;
+    public void refreshStyle() {
+        options = new StripOptions(sp);
+        if (root != null) root.style(options, alpha, editMode);
+        if (auxRoot != null) auxRoot.style(options, alpha, false);
     }
 
     public void setEditMode(boolean on) {
@@ -121,17 +73,16 @@ public class FloatingPanel {
 
     public void setAlpha(float a) {
         alpha = a;
-        if (root != null) root.setAlpha(a);
+        refreshStyle();
     }
 
     public void show() {
         if (added) return;
         try {
-            root = buildBox(ctx);
-            lines = linesOf(root);
-            root.setAlpha(alpha);
+            root = new EnergyStrip(ctx);
+            refreshStyle();
             lp = new WindowManager.LayoutParams(
-                    panelW, panelH,
+                    WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | (editMode ? 0 : WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
@@ -141,7 +92,6 @@ public class FloatingPanel {
             lp.x = panelX;
             lp.y = panelY;
             if (editMode) {
-                root.setBackground(border(0xE60A0E12, 0xCC00E5FF, 12));
                 root.setOnTouchListener(new View.OnTouchListener() {
                     float lastX, lastY;
 
@@ -164,6 +114,14 @@ public class FloatingPanel {
                                 return true;
                             case MotionEvent.ACTION_UP:
                                 if (lp != null) {
+                                    android.graphics.Rect bounds = wm.getCurrentWindowMetrics().getBounds();
+                                    int maxX = Math.max(0, bounds.width() - root.getWidth());
+                                    int maxY = Math.max(0, bounds.height() - root.getHeight());
+                                    if (lp.x < 24) lp.x = 0;
+                                    if (lp.y < 24) lp.y = 0;
+                                    if (lp.x > maxX - 24) lp.x = maxX;
+                                    if (lp.y > maxY - 24) lp.y = maxY;
+                                    wm.updateViewLayout(root, lp);
                                     panelX = lp.x;
                                     panelY = lp.y;
                                     sp.edit().putInt("panelX", panelX).putInt("panelY", panelY).apply();
@@ -176,7 +134,7 @@ public class FloatingPanel {
             }
             wm.addView(root, lp);
             added = true;
-            Log.i(TAG, "panel shown " + panelW + "x" + panelH + " at " + panelX + "," + panelY
+            Log.i(TAG, "panel shown at " + panelX + "," + panelY
                     + (editMode ? " (edit)" : ""));
         } catch (Throwable t) {
             Log.e(TAG, "panel show", t);
@@ -190,7 +148,6 @@ public class FloatingPanel {
         }
         added = false;
         root = null;
-        lines = null;
     }
 
     /** 副驾屏再投一份（carapp 同款）。 */
@@ -199,10 +156,10 @@ public class FloatingPanel {
         try {
             Context dc = ctx.createDisplayContext(d);
             auxWm = (WindowManager) dc.getSystemService(Context.WINDOW_SERVICE);
-            auxRoot = buildBox(dc);
-            auxLines = linesOf(auxRoot);
+            auxRoot = new EnergyStrip(dc);
+            refreshStyle();
             WindowManager.LayoutParams alp = new WindowManager.LayoutParams(
-                    panelW, panelH,
+                    WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
@@ -215,7 +172,6 @@ public class FloatingPanel {
         } catch (Throwable t) {
             Log.e(TAG, "aux panel 失败（该屏可能是私有的）: " + t);
             auxRoot = null;
-            auxLines = null;
         }
     }
 
@@ -225,36 +181,32 @@ public class FloatingPanel {
         } catch (Throwable ignored) {
         }
         auxRoot = null;
-        auxLines = null;
         auxWm = null;
     }
 
-    /** texts 固定 6 行；colors 同样 6 个。 */
-    public void update(String[] texts, int[] colors) {
-        apply(lines, texts, colors);
-        apply(auxLines, texts, colors);
+    void extras(float energy, float temperature, float voltage, float current, float use) {
+        data[StripOptions.Item.ENERGY.ordinal()] = energy;
+        data[StripOptions.Item.TEMP.ordinal()] = temperature;
+        data[StripOptions.Item.VOLT.ordinal()] = voltage;
+        data[StripOptions.Item.CURRENT.ordinal()] = current;
+        data[StripOptions.Item.USE.ordinal()] = use;
     }
 
-    private void apply(TextView[] tvs, String[] texts, int[] colors) {
-        if (tvs == null || texts == null) return;
-        int n = Math.min(Math.min(tvs.length, texts.length),
-                colors == null ? texts.length : colors.length);
-        for (int i = 0; i < n; i++) {
-            if (texts[i] == null) continue;
-            TextView t = tvs[i];
-            if (!texts[i].contentEquals(t.getText())) t.setText(texts[i]);
-            if (colors != null && t.getCurrentTextColor() != colors[i]) t.setTextColor(colors[i]);
+    public void update(float kw, int soc, int range, int rpm, boolean charging, boolean blocked) {
+        data[StripOptions.Item.POWER.ordinal()] = kw;
+        data[StripOptions.Item.SOC.ordinal()] = soc >= 0 && soc <= 100 ? soc : Float.NaN;
+        data[StripOptions.Item.RANGE.ordinal()] = range >= 0 && range <= 9999 ? range : Float.NaN;
+        data[StripOptions.Item.ENGINE.ordinal()] = rpm >= 0 && rpm <= 9999 ? rpm : Float.NaN;
+        if (root != null) {
+            root.setVisibility(blocked && !editMode ? View.INVISIBLE : View.VISIBLE);
+            root.update(data, charging);
         }
+        if (auxRoot != null) auxRoot.update(data, charging);
     }
 
     public boolean isShown() { return added; }
 
     public boolean isAuxShown() { return auxRoot != null; }
-
-    public int x() { return panelX; }
-    public int y() { return panelY; }
-    public int w() { return panelW; }
-    public int h() { return panelH; }
 
     public void release() {
         hide();
