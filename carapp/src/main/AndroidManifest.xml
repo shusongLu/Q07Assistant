@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+
+    <!-- Android 11+ 包可见性：插件需要列桌面应用 / 绑定导航与 CA 服务 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <package android:name="com.lushu.q07shell" />
+        <package android:name="com.incall.apps.navi" />
+        <package android:name="com.incall.apps.navi.service" />
+        <package android:name="com.incall.apps.sdkservice" />
+        <package android:name="com.incall.apps.sdamedia.onlinemusic" />
+    </queries>
+
+    <application
+        android:label="Q07 实时数据"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:allowBackup="false"
+        android:largeHeap="true"
+        android:supportsRtl="true"
+        android:usesCleartextTraffic="true">
+
+        <activity
+            android:name="com.lushu.q07shell.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="screenSize|orientation|keyboardHidden|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 壳内嵌版：插件本体打包在 assets/plugin.dex + soa*.dex + api-model.json -->
+        <service
+            android:name="com.lushu.q07shell.ShellService"
+            android:exported="false" />
+
+        <service
+            android:name="com.lushu.plugin.HudProxyVpnService"
+            android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+
+        <activity
+            android:name="com.lushu.plugin.HudVpnConsentActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <service
+            android:name="com.lushu.q07shell.A11yService"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/a11y_config" />
+        </service>
+
+        <service
+            android:name="com.lushu.q07shell.NotificationRelay"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name="com.lushu.q07shell.ReloadReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.lushu.q07shell.RELOAD" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name="com.lushu.q07shell.PluginReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.lushu.q07shell.PLUGIN_EVENT" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name="com.lushu.q07shell.BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 长安开发者平台 CA SDK 凭据（保留原 carapp 配置） -->
+        <meta-data
+            android:name="ca_dev_client_id"
+            android:value="${caClientId}" />
+        <meta-data
+            android:name="ca_dev_client_secret"
+            android:value="${caClientSecret}" />
+        <meta-data
+            android:name="pre_ca_dev_client_id"
+            android:value="${preCaClientId}" />
+        <meta-data
+            android:name="pre_ca_dev_client_secret"
+            android:value="${preCaClientSecret}" />
+
+    </application>
+
+</manifest>
