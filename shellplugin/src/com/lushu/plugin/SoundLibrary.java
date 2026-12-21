@@ -37,19 +37,4 @@ final class SoundLibrary {
             throw new IOException("缺少完整音频数据");
         return String.format(Locale.ROOT,"%.2f 秒 · %d Hz · %s",bytes/(2.0*rate*channels),rate,channels==1?"单声道":"双声道");
     }
-
-    static Map<File,String> scan(File folder) throws IOException {
-        if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("无法创建导入目录");
-        File[] all=folder.listFiles();
-        if(all==null) throw new IOException("无法读取导入目录");
-        Arrays.sort(all);
-        Map<File,String> result=new LinkedHashMap<>();
-        for(File f:all){
-            if(!f.getName().toLowerCase(Locale.ROOT).endsWith(".wav") || !f.isFile()
-                    || !folder.getCanonicalFile().equals(f.getCanonicalFile().getParentFile())) continue;
-            try { result.put(f,describe(f)); }
-            catch(IOException e){ result.put(f,"不可用 · "+e.getMessage()); }
-        }
-        return result;
-    }
 }

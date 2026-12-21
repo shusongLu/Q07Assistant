@@ -5,9 +5,14 @@ public class TestSound {
  public static void main(String[] a) throws Exception {
   File f=new File(a[0]);
   System.out.println(SoundLibrary.describe(f));
-  File dir=Files.createTempDirectory(Paths.get("work"),"wavtest").toFile();
-  for(int n:new int[]{0,44,8*1024*1024}) try(RandomAccessFile out=new RandomAccessFile(new File(dir,n+".wav"),"rw")){out.setLength(n);}
-  if(SoundLibrary.scan(dir).values().stream().filter(s->s.startsWith("不可用")).count()!=3) throw new AssertionError();
+  for(int n:new int[]{0,44,SoundLibrary.LIMIT}) {
+   Path sample=Files.createTempFile("wavtest",".wav");
+   try {
+    try(RandomAccessFile out=new RandomAccessFile(sample.toFile(),"rw")){out.setLength(n);}
+    try { SoundLibrary.describe(sample.toFile()); throw new AssertionError(n); }
+    catch(IOException expected) {}
+   } finally { Files.deleteIfExists(sample); }
+  }
   System.out.println("invalid cases OK");
  }
 }

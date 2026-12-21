@@ -382,6 +382,7 @@ public class Q07Plugin implements Plugin {
     private TextView[] tabViews = new TextView[TABS.length];
 
     private final LinkedHashMap<String, TextView> liveVals = new LinkedHashMap<>();
+    private final LinkedHashMap<String, List<TextView>> liveAll = new LinkedHashMap<>();
     private final LinkedHashMap<String, TextView> driveVals = new LinkedHashMap<>();
     private final LinkedHashMap<String, TextView> energyVals = new LinkedHashMap<>();
     private LinearLayout tabBarRef, contentRef;
@@ -426,6 +427,7 @@ public class Q07Plugin implements Plugin {
     private float hudRunBright = 1.5f;
     private static final int CAM_HUD_W = 452, CAM_HUD_H = 254, CAM_HUD_FPS = 30;
     private TextView tvPackPowerLabel;
+    private LinearLayout powerCardPanel;
     private TextView tvMusic;
     private String musicText = "♪ --";
     private Switch swPanel, swEdit, swCamera, swCameraScreen, swCameraHud, swHudSr, swBoot;
@@ -1001,14 +1003,56 @@ public class Q07Plugin implements Plugin {
 
     private void applyPalette() {
         if (darkNow) {
-            cBg = 0xFF0B0E13; cCard = 0xFF151A21; cBorder = 0xFF232C38; cTabBg = 0xFF12171E;
-            cText = 0xFFE8EDF3; cSub = 0xFF93A1B2; cAccent = 0xFF4C8DFF;
-            cOff = 0xFF6B7684; cRipple = 0x33FFFFFF;
+            cBg = 0xFF111315; cCard = 0xFF1D2023; cBorder = 0xFF30353A; cTabBg = 0xFF273441;
+            cText = 0xFFDCE2EA; cSub = 0xFFA8B2C1; cAccent = 0xFF94B5DB;
+            cOff = 0xFF6B7684; cRipple = 0x20FFFFFF;
         } else {
-            cBg = 0xFFF3F5F9; cCard = 0xFFFFFFFF; cBorder = 0xFFE3E8EF; cTabBg = 0xFFE9EDF4;
-            cText = 0xFF111827; cSub = 0xFF6B7280; cAccent = 0xFF2563EB;
+            cBg = 0xFFF3F5F8; cCard = 0xFFFFFFFF; cBorder = 0xFFE3E8EF; cTabBg = 0xFFE8F0FF;
+            cText = 0xFF182230; cSub = 0xFF526173; cAccent = 0xFF245DC8;
             cOff = 0xFF9CA3AF; cRipple = 0x22000000;
         }
+    }
+
+    private static final int POWER_MODE_IDLE = 0;
+    private static final int POWER_MODE_DISCHARGE = 1;
+    private static final int POWER_MODE_CHARGE = 2;
+    private static final int POWER_MODE_REGEN = 3;
+
+    /** 功率四态强调色：放电暖橙、驻车充电薄荷绿、行驶回收青蓝、静置中性灰蓝。 */
+    private int powerAccentColor(int mode) {
+        if (mode == POWER_MODE_DISCHARGE) return darkNow ? 0xFFFFBB70 : 0xFFAE5007;
+        if (mode == POWER_MODE_CHARGE) return darkNow ? 0xFF5FE1BF : 0xFF00785F;
+        if (mode == POWER_MODE_REGEN) return darkNow ? 0xFF72D9F5 : 0xFF0B79A3;
+        return cSub;
+    }
+
+    /** 与左右卡同亮度等级的柔光渐变起点；回收偏青蓝，与右侧电量的绿色区分。 */
+    private int powerTintColor(int mode) {
+        if (mode == POWER_MODE_DISCHARGE) return darkNow ? 0xFF2E261E : 0xFFFFF1E4;
+        if (mode == POWER_MODE_CHARGE) return darkNow ? 0xFF17302D : 0xFFE7F7F1;
+        if (mode == POWER_MODE_REGEN) return darkNow ? 0xFF152D3A : 0xFFE4F2FD;
+        return darkNow ? 0xFF232A33 : 0xFFF1F4FA;
+    }
+
+    private static int blendColor(int from, int to, float fraction) {
+        float f = Math.max(0f, Math.min(1f, fraction));
+        int a = (int)(((from >>> 24) & 0xFF) + (((to >>> 24) & 0xFF) - ((from >>> 24) & 0xFF)) * f + .5f);
+        int r = (int)(((from >>> 16) & 0xFF) + (((to >>> 16) & 0xFF) - ((from >>> 16) & 0xFF)) * f + .5f);
+        int g = (int)(((from >>> 8) & 0xFF) + (((to >>> 8) & 0xFF) - ((from >>> 8) & 0xFF)) * f + .5f);
+        int b = (int)((from & 0xFF) + ((to & 0xFF) - (from & 0xFF)) * f + .5f);
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    private void applyPowerCardTintColors(int tintColor, int cardColor) {
+        if (powerCardPanel == null) return;
+        GradientDrawable background = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{tintColor, cardColor});
+        background.setCornerRadius(dp(18));
+        powerCardPanel.setBackground(background);
+    }
+
+    private void applyPowerCardTint(int mode) {
+        applyPowerCardTintColors(powerTintColor(mode), cCard);
     }
 
     private ColorStateList tint() {
@@ -1042,19 +1086,19 @@ public class Q07Plugin implements Plugin {
     private LinearLayout card(String title) {
         LinearLayout box = new LinearLayout(ctx);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(round(cCard, cBorder, 16));
+        box.setBackground(round(cCard, 0, 16));
         int pad = dp(16);
         box.setPadding(pad, pad, pad, pad);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(14);
         box.setLayoutParams(lp);
-        box.addView(tv(title, 17, cText, true));
+        box.addView(tv(title, 19, cText, true));
         return box;
     }
 
     private void note(LinearLayout parent, String s) {
-        TextView t = tv(s, 13, cSub, false);
+        TextView t = tv(s, 14, cSub, false);
         t.setLineSpacing(dp(3), 1f);
         t.setPadding(0, dp(8), 0, dp(8));
         parent.addView(t);
@@ -1071,15 +1115,18 @@ public class Q07Plugin implements Plugin {
 
     private void styleSwitch(Switch sw, String text) {
         sw.setText(text);
-        sw.setTextSize(15 * SCALE);
+        sw.setMinHeight(dp(64));
+        sw.setTextSize(16 * SCALE);
         sw.setTextColor(cText);
         sw.setPadding(0, dp(8), 0, dp(8));
+        sw.setSwitchPadding(dp(12));
+        sw.setSwitchMinWidth(dp(50));
         sw.setThumbTintList(new ColorStateList(
                 new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
                 new int[]{cAccent, cOff}));
         sw.setTrackTintList(new ColorStateList(
                 new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
-                new int[]{darkNow ? 0x664C8DFF : 0x552563EB, darkNow ? 0x33000000 : 0x22000000}));
+                new int[]{darkNow ? 0xFF395B82 : 0xFFB8D3FA, darkNow ? 0xFF434C59 : 0xFFDCE2EA}));
     }
 
     private Button mkButton(String text, boolean primary) {
@@ -1088,11 +1135,12 @@ public class Q07Plugin implements Plugin {
         b.setAllCaps(false);
         b.setTextSize(14 * SCALE);
         b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setTextColor(primary ? Color.WHITE : cAccent);
+        b.setMinHeight(dp(52));
+        b.setTextColor(new ColorStateList(new int[][]{{-android.R.attr.state_enabled}, {}},
+                new int[]{cSub, primary ? (darkNow ? cText : Color.WHITE) : cAccent}));
         b.setBackground(new RippleDrawable(
                 ColorStateList.valueOf(cRipple),
-                round(primary ? cAccent : Color.TRANSPARENT,
-                        primary ? 0 : (darkNow ? 0x664C8DFF : 0x552563EB), 22),
+                round(primary ? (darkNow ? 0xFF315782 : cAccent) : cTabBg, 0, 14),
                 null));
         b.setPadding(dp(14), dp(8), dp(14), dp(8));
         b.setStateListAnimator(null);
@@ -1130,8 +1178,15 @@ public class Q07Plugin implements Plugin {
     private RadioButton radio(String text, int id, boolean checked) {
         RadioButton rb = new RadioButton(ctx);
         rb.setText(text);
+        rb.setMinHeight(dp(48));
         rb.setTextSize(15 * SCALE);
-        rb.setTextColor(cText);
+        rb.setPadding(dp(6), dp(6), dp(8), dp(6));
+        rb.setTextColor(new ColorStateList(new int[][]{{android.R.attr.state_checked}, {}},
+                new int[]{cAccent, cText}));
+        android.graphics.drawable.StateListDrawable option = new android.graphics.drawable.StateListDrawable();
+        option.addState(new int[]{android.R.attr.state_checked}, round(cTabBg, 0, 12));
+        option.addState(new int[]{}, round(Color.TRANSPARENT, 0, 12));
+        rb.setBackground(new RippleDrawable(ColorStateList.valueOf(cRipple), option, null));
         rb.setButtonTintList(tint());
         rb.setId(id);
         rb.setChecked(checked);
@@ -1140,57 +1195,172 @@ public class Q07Plugin implements Plugin {
 
     // ================================================================ 界面骨架
 
+    // 24-unit outline symbols, rendered at the host density.
+    private android.graphics.drawable.Drawable symbol(int id, int color, int size) {
+        int px = dp(size);
+        Bitmap bitmap = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(bitmap);
+        c.scale(px / 24f, px / 24f);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeCap(Paint.Cap.ROUND);
+        p.setStrokeJoin(Paint.Join.ROUND);
+        p.setStrokeWidth(1.75f);
+        p.setColor(color);
+        switch (id) {
+            case 0: // dial
+                c.drawArc(2, 3, 22, 23, 145, 250, false, p);
+                c.drawLine(12, 13, 17, 8, p);
+                c.drawCircle(12, 13, 1, p);
+                c.drawLine(6, 19, 18, 19, p);
+                break;
+            case 1: // connectors
+                c.drawLines(new float[]{8,6,2,12, 2,12,8,18, 16,6,22,12, 22,12,16,18, 10,19,14,5}, p);
+                break;
+            case 2:
+                c.drawRoundRect(2, 4, 22, 20, 3, 3, p);
+                c.drawRoundRect(11, 10, 19, 17, 1, 1, p);
+                break;
+            case 3:
+                c.drawRoundRect(2, 5, 22, 19, 3, 3, p);
+                c.drawCircle(12, 12, 4, p);
+                c.drawPoint(18, 8, p);
+                break;
+            case 4:
+                c.drawRoundRect(2, 3, 22, 17, 3, 3, p);
+                c.drawLine(8, 21, 16, 21, p);
+                break;
+            case 5:
+                c.drawLines(new float[]{2,10,4,5, 4,5,20,5, 20,5,22,10, 3,18,21,18,
+                        9,12,12,9, 12,9,15,12, 12,9,12,15}, p);
+                break;
+            case 6:
+                int[] heights = {3, 7, 10, 5, 2};
+                for (int i = 0; i < heights.length; i++) {
+                    int h = heights[i];
+                    c.drawLine(4 + i * 4, 12 - h, 4 + i * 4, 12 + h, p);
+                }
+                break;
+            case 7:
+                for (int y = 6; y <= 18; y += 6) {
+                    int x = y == 12 ? 16 : 8;
+                    c.drawLine(3, y, x - 2, y, p);
+                    c.drawCircle(x, y, 2, p);
+                    c.drawLine(x + 2, y, 21, y, p);
+                }
+                break;
+            case 8:
+                c.drawRoundRect(2, 6, 19, 18, 2, 2, p);
+                c.drawLine(22, 10, 22, 14, p);
+                break;
+            case 9:
+                c.drawLines(new float[]{4,20,9,4, 20,20,15,4, 12,6,12,9, 12,14,12,18}, p);
+                break;
+        }
+        android.graphics.drawable.BitmapDrawable icon =
+                new android.graphics.drawable.BitmapDrawable(ctx.getResources(), bitmap);
+        icon.setBounds(0, 0, px, px);
+        return icon;
+    }
+
+    private int pageWidth;
+
+    private LinearLayout column() {
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.VERTICAL);
+        return box;
+    }
+
+    private void pair(LinearLayout parent, View first, View second) {
+        if (pageWidth < dp(680)) {
+            parent.addView(first);
+            parent.addView(second);
+            return;
+        }
+        LinearLayout row = new LinearLayout(ctx);
+        parent.addView(row);
+        LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(0, -2, 1);
+        left.rightMargin = dp(16);
+        left.topMargin = dp(16);
+        row.addView(first, left);
+        LinearLayout.LayoutParams right = new LinearLayout.LayoutParams(0, -2, 1);
+        right.topMargin = dp(16);
+        row.addView(second, right);
+    }
+
     private void buildUi(ViewGroup host) {
         hideBackCatcher();
         host.setBackgroundColor(cBg);
         LinearLayout rootAll = new LinearLayout(ctx);
-        rootAll.setOrientation(LinearLayout.VERTICAL);
         host.addView(rootAll, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        int width = host.getWidth() - host.getPaddingLeft() - host.getPaddingRight();
+        if (width <= 0) width = Math.round(ctx.getResources().getConfiguration().screenWidthDp
+                * ctx.getResources().getDisplayMetrics().density);
+        boolean side = width >= dp(720);
+        int rail = side ? dp(width >= dp(960) ? 176 : 144) : 0;
+        pageWidth = width - rail - dp(40);
+        rootAll.setOrientation(side ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        LinearLayout nav = column();
+        nav.setBackgroundColor(cCard);
+        rootAll.addView(nav, new LinearLayout.LayoutParams(side ? rail : -1, side ? -1 : -2));
+        tabBarRef = nav;
         LinearLayout head = new LinearLayout(ctx);
-        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setOrientation(side ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setPadding(dp(18), dp(24), dp(18), dp(10));
-        head.addView(tv("Q07 实时数据", 26, cText, true));
+        head.setPadding(dp(14), dp(10), dp(10), dp(8));
+        head.addView(tv("Q07", 24, cText, true));
         tvStatus = tv("  ·  v" + appVersionName(), 14, cSub, false);
         head.addView(tvStatus);
-        rootAll.addView(head);
+        nav.addView(head);
 
-        LinearLayout tabBar = new LinearLayout(ctx);
-        tabBar.setOrientation(LinearLayout.HORIZONTAL);
-        tabBar.setBackground(round(cTabBg, cBorder, 14));
-        LinearLayout.LayoutParams tblp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        tblp.leftMargin = dp(18);
-        tblp.rightMargin = dp(18);
-        tabBar.setLayoutParams(tblp);
-        tabBar.setPadding(dp(4), dp(4), dp(4), dp(4));
-        for (int i = 0; i < TABS.length; i++) {
-            final int idx = i;
-            TextView t = tv(TABS[i], 15, cSub, true);
-            t.setGravity(Gravity.CENTER);
-            t.setPadding(0, dp(10), 0, dp(10));
-            t.setLayoutParams(new LinearLayout.LayoutParams(0,
-                    LinearLayout.LayoutParams.WRAP_CONTENT, i == 6 ? 1.65f : 1f));
+        FrameLayout viewport = side ? new ScrollView(ctx) : new android.widget.HorizontalScrollView(ctx);
+        nav.addView(viewport, side ? new LinearLayout.LayoutParams(-1, 0, 1)
+                : new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout tabBar = new LinearLayout(ctx) {
+            private final GradientDrawable marker = round(cTabBg, 0, 12);
+            @Override protected void dispatchDraw(Canvas canvas) {
+                View active = tabViews[curTab];
+                if (active != null && active.getParent() == this) {
+                    marker.setBounds(active.getLeft(), active.getTop(), active.getRight(), active.getBottom());
+                    canvas.save();
+                    canvas.translate(navOffsetX, navOffsetY);
+                    marker.draw(canvas);
+                    canvas.restore();
+                }
+                super.dispatchDraw(canvas);
+            }
+        };
+        tabBar.setOrientation(side ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        viewport.addView(tabBar, new FrameLayout.LayoutParams(side ? -1 : -2, -2));
+        tabBar.setPadding(dp(8), dp(4), dp(8), dp(8));
+        for (int idx : new int[]{0, 2, 3, 4, 5, 6, 1, 7}) {
+            TextView t = tv(TABS[idx], 16, cSub, false);
+            t.setGravity(side ? Gravity.START | Gravity.CENTER_VERTICAL : Gravity.CENTER);
+            t.setCompoundDrawables(symbol(idx, cSub, 21), null, null, null);
+            t.setCompoundDrawablePadding(dp(8));
+            t.setFocusable(true);
+            t.setMinHeight(dp(56));
+            t.setPadding(dp(10), dp(8), dp(10), dp(8));
             t.setOnClickListener(v -> switchTab(idx));
-            tabBar.addView(t);
-            tabViews[i] = t;
+            tabBar.addView(t, new LinearLayout.LayoutParams(side ? -1 : -2, -2));
+            tabViews[idx] = t;
         }
-        rootAll.addView(tabBar);
-        tabBarRef = tabBar;
 
-        LinearLayout content = new LinearLayout(ctx);
-        content.setOrientation(LinearLayout.VERTICAL);
-        rootAll.addView(content, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout body = column();
+        rootAll.addView(body, side ? new LinearLayout.LayoutParams(0, -1, 1)
+                : new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout content = column();
+        body.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
         contentRef = content;
 
         for (int i = 0; i < TABS.length; i++) {
             ScrollView sc = new ScrollView(ctx);
             LinearLayout page = new LinearLayout(ctx);
             page.setOrientation(LinearLayout.VERTICAL);
-            page.setPadding(dp(18), 0, dp(18), dp(28));
+            page.setPadding(dp(20), dp(12), dp(20), dp(28));
+            if (i > 1) page.addView(tv(TABS[i], 24, cText, true));
             sc.addView(page);
             sc.setVisibility(i == 0 ? View.VISIBLE : View.GONE);
             content.addView(sc, new LinearLayout.LayoutParams(
@@ -1205,7 +1375,7 @@ public class Q07Plugin implements Plugin {
         drivePage.setPadding(dp(18), 0, dp(18), dp(28));
         driveScroll.addView(drivePage);
         driveScroll.setVisibility(View.GONE);
-        rootAll.addView(driveScroll, new LinearLayout.LayoutParams(
+        body.addView(driveScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         energyScroll = new ScrollView(ctx);
@@ -1214,10 +1384,11 @@ public class Q07Plugin implements Plugin {
         energyPage.setPadding(dp(18), 0, dp(18), dp(28));
         energyScroll.addView(energyPage);
         energyScroll.setVisibility(View.GONE);
-        rootAll.addView(energyScroll, new LinearLayout.LayoutParams(
+        body.addView(energyScroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         liveVals.clear();
+        liveAll.clear();
         buildDataPage(pages[0]);
         buildApiPage(pages[1]);
         buildPanelPage(pages[2]);
@@ -1231,15 +1402,46 @@ public class Q07Plugin implements Plugin {
         switchTab(Math.max(0, Math.min(curTab, TABS.length - 1)));
     }
 
+    private float navOffsetX, navOffsetY;
+    private android.animation.ValueAnimator navMotion;
+
     private void switchTab(int idx) {
         stopSound();
+        boolean moving = idx != curTab && tabViews[idx].isLaidOut()
+                && android.animation.ValueAnimator.areAnimatorsEnabled();
+        if (navMotion != null) navMotion.cancel();
+        TextView next = tabViews[idx];
+        float dx = tabViews[curTab].getX() + navOffsetX - next.getX();
+        float dy = tabViews[curTab].getY() + navOffsetY - next.getY();
+        navOffsetX = navOffsetY = 0;
+        if (moving) {
+            navMotion = android.animation.ValueAnimator.ofFloat(1, 0);
+            navMotion.setDuration(180);
+            navMotion.addUpdateListener(a -> {
+                float fraction = (float) a.getAnimatedValue();
+                navOffsetX = dx * fraction;
+                navOffsetY = dy * fraction;
+                if (next.getParent() instanceof View) ((View) next.getParent()).invalidate();
+            });
+            navMotion.start();
+        }
         curTab = idx;
         for (int i = 0; i < TABS.length; i++) {
             ScrollView sc = (ScrollView) pages[i].getParent();
             sc.setVisibility(i == idx ? View.VISIBLE : View.GONE);
             boolean on = i == idx;
-            tabViews[i].setTextColor(on ? Color.WHITE : cSub);
-            tabViews[i].setBackground(on ? round(cAccent, 0, 11) : round(Color.TRANSPARENT, 0, 11));
+            sc.animate().cancel();
+            sc.setAlpha(on && moving ? .55f : 1f);
+            if (on && moving) sc.animate().alpha(1f).setDuration(180).start();
+            TextView tab = tabViews[i];
+            tab.setSelected(on);
+            tab.setTypeface(on ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            tab.setTextColor(on ? cAccent : cSub);
+            tab.getCompoundDrawables()[0].setTint(on ? cAccent : cSub);
+            tab.setBackground(new RippleDrawable(ColorStateList.valueOf(cRipple),
+                    round(Color.TRANSPARENT, 0, 12), null));
+            if (on) tab.post(() -> tab.requestRectangleOnScreen(
+                    new android.graphics.Rect(0, 0, tab.getWidth(), tab.getHeight()), true));
         }
         if (idx == 5) {
             try { HudProxyVpnService.replaySniff(); } catch (Throwable ignored) {}
@@ -1264,29 +1466,363 @@ public class Q07Plugin implements Plugin {
 
     // ================================================================ 数据页
 
-    private void buildDataPage(LinearLayout page) {
-        TextView head = tv("实时数据", 16, cText, true);
-        head.setPadding(0, dp(12), 0, dp(2));
-        page.addView(head);
-        note(page, "SOA 0.5 秒刷新   ·   CA 充电功率 2 秒刷新");
+    private EnergyFlow flow;
+    private MeterStrip batteryLevel, speedLevel;
 
-        // 英雄卡：充电功率。CA 的 totalCurrent 实际是充电侧电流（见 recon/power-calibration.md §8），
-        // 行驶/放电时车端直接返回 0；实时放电功率改用 BCU[0] 总压 × BCU[1] 总电流。
-        LinearLayout hero = new LinearLayout(ctx);
-        hero.setOrientation(LinearLayout.VERTICAL);
-        hero.setBackground(round(cCard, cBorder, 18));
-        hero.setPadding(dp(22), dp(16), dp(22), dp(16));
-        tvPackPowerLabel = tv("电池功率", 14, cSub, false);
-        hero.addView(tvPackPowerLabel);
-        TextView heroVal = tv("—", 40, cAccent, true);
-        heroVal.setPadding(0, dp(4), 0, 0);
-        hero.addView(heroVal);
-        liveVals.put("电池功率", heroVal);
-        hero.addView(tv("电池功率 = 电池总压 × 总电流（BCU 实时，0.5 秒刷新）；正=充电，负=放电，充电侧功率见下方「充电功率」", 12, cSub, false));
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        hlp.topMargin = dp(8);
-        page.addView(hero, hlp);
+    private final class MeterStrip extends View {
+        private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final boolean battery;
+        private float fraction;
+        private int tint;
+
+        MeterStrip(boolean battery) {
+            super(ctx);
+            this.battery = battery;
+        }
+
+        void display(float value) {
+            setVisibility(Float.isFinite(value) ? VISIBLE : INVISIBLE);
+            if (!Float.isFinite(value)) return;
+            fraction = Math.max(0, Math.min(1, value / (battery ? 100f : 240f)));
+            tint = battery ? (value <= 20 ? (darkNow ? 0xFFFFBC75 : 0xFFAA5009)
+                    : (darkNow ? 0xFF68D5BA : 0xFF00785F)) : cAccent;
+            if (battery) liveVals.get("电量").setTextColor(tint);
+            invalidate();
+        }
+
+        @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+            if (!battery && w > 0) ink.setShader(new android.graphics.LinearGradient(
+                    0, 0, w, 0, cAccent, darkNow ? 0xFF75D5D1 : 0xFF16AFA8,
+                    android.graphics.Shader.TileMode.CLAMP));
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            float y = getHeight() * .5f, half = dp(battery ? 6 : 3);
+            int count = battery ? 20 : 1;
+            float pitch = getWidth() / (float) count;
+            float gap = battery ? dp(2) : 0;
+            android.graphics.Shader gradient = ink.getShader();
+            for (int i = 0; i < count; i++) {
+                float left = i * pitch, right = left + pitch - gap;
+                ink.setShader(null);
+                ink.setColor(darkNow ? 0xFF394149 : 0xFFD6E1E7);
+                canvas.drawRoundRect(left, y - half, right, y + half, dp(2), dp(2), ink);
+                float fill = Math.min(1, fraction * count - i);
+                if (fill <= 0) continue;
+                ink.setShader(gradient);
+                ink.setColor(tint);
+                canvas.drawRoundRect(left, y - half, left + (right - left) * fill,
+                        y + half, dp(2), dp(2), ink);
+            }
+            ink.setShader(gradient);
+        }
+    }
+
+    // Direction comes from the existing BCU status, including its idle dead band.
+    private final class EnergyFlow extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private int direction;
+        private int mode = POWER_MODE_IDLE;
+        private String lastState;
+        private long lastFrame;
+        private float phase, rate;
+        private int currentAccent;
+        private int currentTint;
+        private android.animation.ValueAnimator colorAnimator;
+        private final Paint icon = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Path body = new android.graphics.Path();
+        private final android.graphics.Path bolt = new android.graphics.Path();
+
+        private void drawEndpoints(Canvas c, float x, float y) {
+            icon.setColor(cText);
+            icon.setStyle(Paint.Style.STROKE);
+            icon.setStrokeWidth(2.0f);
+            icon.setStrokeJoin(Paint.Join.ROUND);
+            icon.setStrokeCap(Paint.Cap.ROUND);
+            c.save();
+            c.translate(x, y);
+            c.scale(dp(44) / 52f, dp(44) / 52f);
+            c.drawPath(body, icon);
+            c.drawCircle(-14, 7, 4.5f, icon);
+            c.drawCircle(14, 7, 4.5f, icon);
+            c.drawLine(-18, -2, 13, -2, icon);
+            c.drawLine(-4, -10, -4, -2, icon);
+            c.drawLine(19, 1, 23, 1, icon);
+            c.restore();
+            c.save();
+            c.translate(getWidth() - x, y);
+            c.scale(dp(44) / 52f, dp(44) / 52f);
+            c.drawRoundRect(-20, -12, 17, 12, 4, 4, icon);
+            c.drawLine(21, -4, 21, 4, icon);
+            icon.setStyle(Paint.Style.FILL);
+            icon.setColor(direction == 0 ? cSub : paint.getColor());
+            icon.setAlpha(255);
+            c.drawPath(bolt, icon);
+            c.restore();
+        }
+
+        EnergyFlow() {
+            super(ctx);
+            body.moveTo(-19, 7);
+            body.lineTo(-24, 6);
+            body.lineTo(-24, -3);
+            body.lineTo(-14, -10);
+            body.quadTo(-6, -13, 4, -10);
+            body.lineTo(14, -3);
+            body.quadTo(25, -2, 24, 6);
+            body.lineTo(19, 7);
+            body.moveTo(-9, 7);
+            body.lineTo(9, 7);
+            bolt.moveTo(1, -9);
+            bolt.lineTo(-9, 2);
+            bolt.lineTo(-3, 2);
+            bolt.lineTo(-5, 9);
+            bolt.lineTo(6, -2);
+            bolt.lineTo(0, -2);
+            bolt.close();
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeWidth(dp(2));
+            currentAccent = powerAccentColor(POWER_MODE_IDLE);
+            currentTint = powerTintColor(POWER_MODE_IDLE);
+        }
+
+        void display(String state) {
+            if (state.equals(lastState)) return;
+            lastState = state;
+            int nextMode;
+            if ("放电".equals(state)) {
+                direction = -1;
+                nextMode = POWER_MODE_DISCHARGE;
+            } else if ("回收".equals(state) || "能量回收".equals(state)) {
+                direction = 1;
+                nextMode = POWER_MODE_REGEN;
+            } else if ("充电".equals(state)) {
+                direction = 1;
+                nextMode = POWER_MODE_CHARGE;
+            } else {
+                direction = 0;
+                nextMode = POWER_MODE_IDLE;
+            }
+            mode = nextMode;
+            tvPackPowerLabel.setText(mode == POWER_MODE_CHARGE ? "充入功率"
+                    : mode == POWER_MODE_REGEN ? "回收功率"
+                    : mode == POWER_MODE_DISCHARGE ? "输出功率" : "电池功率");
+            setContentDescription(mode == POWER_MODE_CHARGE ? "充电设备向电池充电"
+                    : mode == POWER_MODE_REGEN ? "行驶中能量回收，动能流向电池"
+                    : mode == POWER_MODE_DISCHARGE ? "电池向车辆供电"
+                    : "—".equals(state) ? "暂无车辆功率数据" : "电池静置");
+            // 能量流直接绘制在功率卡片上，不再套一层厚重的独立灰底盒子。
+            setBackground(null);
+            animateAppearance(powerAccentColor(mode), powerTintColor(mode));
+        }
+
+        /** 底色、主数字、流线、状态胶囊共用 240ms 过渡，方向仍立即切换以保持数据实时性。 */
+        private void animateAppearance(int targetAccent, int targetTint) {
+            if (colorAnimator != null) colorAnimator.cancel();
+            final int fromAccent = currentAccent;
+            final int fromTint = currentTint;
+            if ((fromAccent == targetAccent && fromTint == targetTint) || !android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                applyAppearance(targetAccent, targetTint);
+                return;
+            }
+            colorAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f);
+            colorAnimator.setDuration(240L);
+            colorAnimator.setInterpolator(new android.view.animation.DecelerateInterpolator());
+            colorAnimator.addUpdateListener(a -> {
+                float f = (Float)a.getAnimatedValue();
+                applyAppearance(blendColor(fromAccent, targetAccent, f), blendColor(fromTint, targetTint, f));
+            });
+            colorAnimator.start();
+        }
+
+        private void applyAppearance(int accent, int tintColor) {
+            currentAccent = accent;
+            currentTint = tintColor;
+            paint.setColor(accent);
+            applyPowerCardTintColors(tintColor, cCard);
+            TextView status = liveVals.get("充放电方向");
+            if (status != null) {
+                status.setTextColor(accent);
+                status.setBackground(round((accent & 0xFFFFFF) | 0x19000000, 0, 12));
+            }
+            TextView powerValue = liveVals.get("电池功率");
+            if (powerValue != null) powerValue.setTextColor(mode == POWER_MODE_IDLE ? cText : accent);
+            invalidate();
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            if (colorAnimator != null) colorAnimator.cancel();
+            colorAnimator = null;
+            super.onDetachedFromWindow();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            // 不再绘制“车辆 / 电池”文字，两端图标整体垂直居中，留出更干净的横向能量流区域。
+            float y = getHeight() / 2f;
+            float edge = dp(32);
+            drawEndpoints(canvas, edge, y);
+            float left = edge + dp(30);
+            float length = getWidth() - 2 * left;
+            if (length <= 0) return;
+            if (direction < 0) canvas.scale(-1, 1, getWidth() / 2f, y);
+            paint.setAlpha(direction == 0 ? 65 : 45);
+            canvas.drawLine(left, y, left + length, y, paint);
+            if (direction == 0) return;
+            boolean moving = android.animation.ValueAnimator.areAnimatorsEnabled() && isShown();
+            long now = getDrawingTime();
+            if (moving) phase = (phase + Math.min(64L, now - lastFrame) * rate / 1000f) % 1f;
+            else phase = .5f;
+            lastFrame = now;
+            int count = Math.max(2, Math.round(length / dp(26)));
+            for (int i = 0; i < count; i++) {
+                float progress = (i + phase) / count;
+                float x = left + progress * length;
+                float fade = Math.min(1, 6 * Math.min(progress, 1 - progress));
+                paint.setAlpha((int) (35 * fade));
+                canvas.drawCircle(x, y, dp(6), paint);
+                paint.setAlpha((int) (255 * fade));
+                canvas.drawLine(x - dp(3), y - dp(5), x + dp(2), y, paint);
+                canvas.drawLine(x - dp(3), y + dp(5), x + dp(2), y, paint);
+            }
+            if (moving) postInvalidateOnAnimation();
+        }
+    }
+
+    private TextView reading(String key, int size, int color) {
+        TextView value = tv("—", size, color, true);
+        value.setFontFeatureSettings("tnum");
+        liveVals.put(key, value);
+        List<TextView> bound = liveAll.get(key);
+        if (bound == null) {
+            bound = new ArrayList<>();
+            liveAll.put(key, bound);
+        }
+        bound.add(value);
+        return value;
+    }
+
+    private LinearLayout metricPanel(LinearLayout strip, boolean wide, String title, int icon, int tint) {
+        LinearLayout box = column();
+        box.setPadding(dp(16), dp(14), dp(16), dp(14));
+        GradientDrawable background = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{tint, cCard});
+        background.setCornerRadius(dp(18));
+        box.setBackground(background);
+        box.setElevation(dp(2));
+        box.setOutlineAmbientShadowColor(0x332B4660);
+        box.setOutlineSpotShadowColor(0x222B4660);
+        TextView label = tv(title, 16, cSub, true);
+        label.setCompoundDrawables(symbol(icon, cSub, 21), null, null, null);
+        label.setCompoundDrawablePadding(dp(8));
+        if (title.equals("电池功率") || title.equals("车速")) {
+            boolean gear = title.equals("车速");
+            if (!gear) tvPackPowerLabel = label;
+            LinearLayout top = new LinearLayout(ctx);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            top.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+            TextView state = reading(gear ? "挡位" : "充放电方向", gear ? 15 : 13, gear ? cAccent : cSub);
+            if (gear) {
+                state.setBackground(round(cCard, 0, 9));
+                state.setGravity(Gravity.CENTER);
+                state.setMinWidth(dp(38));
+            }
+            state.setPadding(dp(8), dp(2), dp(8), dp(2));
+            top.addView(state, new LinearLayout.LayoutParams(-2, -2));
+            box.addView(top);
+        } else {
+            box.addView(label);
+        }
+        LinearLayout.LayoutParams lp = wide ? new LinearLayout.LayoutParams(0, -1, 1)
+                : new LinearLayout.LayoutParams(-1, -2);
+        if (strip.getChildCount() > 0) {
+            if (wide) lp.leftMargin = dp(12); else lp.topMargin = dp(10);
+        }
+        strip.addView(box, lp);
+        return box;
+    }
+
+    private void headline(LinearLayout box, String key, int size, int color) {
+        TextView value = reading(key, size, color);
+        value.setTag(new NumericTransition(value, key));
+        value.setGravity(Gravity.CENTER_VERTICAL);
+        value.setMaxLines(1);
+        value.setAutoSizeTextTypeUniformWithConfiguration(dp(16), dp(size), 1,
+                android.util.TypedValue.COMPLEX_UNIT_PX);
+        box.addView(value, new LinearLayout.LayoutParams(-1, dp(82)));
+    }
+
+    private void dataRow(LinearLayout parent, String key) {
+        LinearLayout line = hrow(parent);
+        line.setPadding(0, dp(5), 0, dp(5));
+        line.setMinimumHeight(dp(44));
+        addWide(line, tv(key, 15, cSub, false), 1);
+        boolean range = "剩余里程".equals(key);
+        TextView value = reading(key, range ? 24 : 19, range ? cAccent : cText);
+        if (!"充电状态".equals(key) && !"预计放电时间".equals(key)
+                && !"电源".equals(key) && !"转向灯".equals(key)) {
+            value.setTag(new NumericTransition(value, key));
+        }
+        value.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        line.addView(value, new LinearLayout.LayoutParams(0, -2, 1.2f));
+    }
+
+    private LinearLayout dataGroup(String name, String... keys) {
+        LinearLayout box = card(name);
+        for (int i = 0; i < keys.length; i++) {
+            if (i > 0) {
+                View divider = new View(ctx);
+                divider.setBackgroundColor(cBorder);
+                box.addView(divider, new LinearLayout.LayoutParams(-1, 1));
+            }
+            dataRow(box, keys[i]);
+        }
+        return box;
+    }
+
+    private void buildDataPage(LinearLayout page) {
+        LinearLayout header = hrow(page);
+        addWide(header, tv("车辆数据", 24, cText, true), 1);
+        boolean wide = pageWidth >= dp(690);
+        LinearLayout strip = new LinearLayout(ctx);
+        strip.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        page.addView(strip);
+        LinearLayout drive = metricPanel(strip, wide, "车速", 9, darkNow ? 0xFF202C39 : 0xFFEAF2FD);
+        headline(drive, "车速", 58, cAccent);
+        speedLevel = new MeterStrip(false);
+        drive.addView(speedLevel, new LinearLayout.LayoutParams(-1, dp(44)));
+        dataRow(drive, "总里程");
+
+        LinearLayout power = metricPanel(strip, wide, "电池功率", 0, powerTintColor(POWER_MODE_IDLE));
+        powerCardPanel = power;
+        applyPowerCardTint(POWER_MODE_IDLE);
+        headline(power, "电池功率", 48, cText);
+        flow = new EnergyFlow();
+        // 与左右卡的 44dp 进度条占同一行，底部再对齐一行辅助数据，三张卡共用同一三段式节奏。
+        power.addView(flow, new LinearLayout.LayoutParams(-1, dp(44)));
+        dataRow(power, "电池电流");
+
+        int green = darkNow ? 0xFF5FE1BF : 0xFF00785F;
+        LinearLayout battery = metricPanel(strip, wide, "电量", 8, darkNow ? 0xFF1B302C : 0xFFEAF8F3);
+        headline(battery, "电量", 50, green);
+        batteryLevel = new MeterStrip(true);
+        battery.addView(batteryLevel, new LinearLayout.LayoutParams(-1, dp(44)));
+        dataRow(battery, "剩余里程");
+
+        strip.setAlpha(0f);
+        strip.setTranslationY(dp(8));
+        strip.animate().alpha(1f).translationY(0).setDuration(350).start();
+        TextView details = tv("速度条满格为 240 km/h，电量条每格 5%。\n正值充电，负值放电。方向按电池电流判断，包含能量回收。\n电池功率 = 电池总压 × 总电流（BCU 实时）\nSOA 0.5 秒刷新，CA 充电功率 2 秒刷新。", 14, cSub, false);
+        details.setVisibility(View.GONE);
+        TextView toggle = tv("查看公式与刷新频率", 14, cAccent, true);
+        toggle.setMinHeight(dp(48));
+        toggle.setGravity(Gravity.CENTER_VERTICAL);
+        toggle.setOnClickListener(v -> {
+            boolean open = details.getVisibility() == View.GONE;
+            details.setVisibility(open ? View.VISIBLE : View.GONE);
+            toggle.setText(open ? "收起说明" : "查看公式与刷新频率");
+        });
+        header.addView(toggle);
+        page.addView(details);
 
         LinearLayout buttons = new LinearLayout(ctx);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
@@ -1295,6 +1831,11 @@ public class Q07Plugin implements Plugin {
         blp.topMargin = dp(12);
         TextView driveB = serviceBtn("行驶服务", this::openDrivePage);
         TextView energyB = serviceBtn("能量电池", this::openEnergyPage);
+        for (TextView button : new TextView[]{driveB, energyB}) {
+            button.setBackground(new RippleDrawable(ColorStateList.valueOf(cRipple), round(cCard, 0, 14), null));
+            button.setMinHeight(dp(48));
+            button.setPadding(dp(8), dp(8), dp(8), dp(8));
+        }
         buttons.addView(driveB, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0,
@@ -1303,14 +1844,15 @@ public class Q07Plugin implements Plugin {
         buttons.addView(energyB, elp);
         page.addView(buttons, blp);
 
-        addTileRow(page, "电量", "剩余里程", "总里程");
-        addTileRow(page, "电池电压", "电池电流", "充电电流");
-        addTileRow(page, "充电功率", "充放电方向", "预计放电时间");
-        addTileRow(page, "充电状态", "母线电压", "剩余可用能量");
-        addTileRow(page, "挡位", "车速", "电源");
-        addTileRow(page, "发动机转速", "目标转速", "转向灯");
-        addFullTile(page, "增程器");
-        addFullTile(page, "媒体");
+        pair(page, dataGroup("动力电池", "电池电压", "电池电流", "母线电压", "剩余可用能量"),
+                dataGroup("充电与放电", "充电状态", "充电功率", "充电电流", "预计放电时间"));
+        pair(page, dataGroup("车辆状态", "电源", "转向灯"),
+                dataGroup("发动机", "发动机转速", "目标转速"));
+        for (String key : new String[]{"增程器", "媒体"}) {
+            LinearLayout box = card(key);
+            box.addView(reading(key, 18, cText));
+            page.addView(box);
+        }
 
         LinearLayout st = card("运行状态");
         tvCamStatus = tv("摄像头 --", 15, cText, false);
@@ -1446,7 +1988,7 @@ public class Q07Plugin implements Plugin {
     /** 六列卡片网格。 */
     private void buildKeyGrid(LinearLayout page, DK[] keys, LinkedHashMap<String, TextView> vals) {
         vals.clear();
-        final int COLS = 6;
+        final int COLS = Math.max(1, Math.min(6, pageWidth / dp(168)));
         for (int start = 0; start < keys.length; start += COLS) {
             LinearLayout row = new LinearLayout(ctx);
             row.setOrientation(LinearLayout.HORIZONTAL);
@@ -1469,7 +2011,7 @@ public class Q07Plugin implements Plugin {
                 box.setOrientation(LinearLayout.VERTICAL);
                 box.setBackground(round(cCard, cBorder, 12));
                 box.setPadding(dp(12), dp(9), dp(12), dp(9));
-                TextView k = tv(dk.label, 10, cSub, false);
+                TextView k = tv(dk.label, 14, cSub, false);
                 k.setMaxLines(2);
                 box.addView(k);
                 TextView v = tv("—", 14, cText, true);
@@ -1505,58 +2047,125 @@ public class Q07Plugin implements Plugin {
     }
 
     private TextView serviceBtn(String label, Runnable action) {
-        TextView b = tv(label + "  →", 16, Color.WHITE, true);
+        TextView b = tv(label + "  →", 16, cAccent, true);
         b.setGravity(Gravity.CENTER);
-        b.setBackground(round(cAccent, 0, 14));
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(cRipple), round(cTabBg, 0, 14), null));
         b.setPadding(dp(10), dp(14), dp(10), dp(14));
         b.setOnClickListener(v -> action.run());
         return b;
     }
 
-    /** 一个数据小卡片：标签 + 大号数值。 */
-    private LinearLayout tile(String label, String initial, float valueSize) {
-        LinearLayout box = new LinearLayout(ctx);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(round(cCard, cBorder, 16));
-        box.setPadding(dp(16), dp(12), dp(16), dp(12));
-        box.addView(tv(label, 12, cSub, false));
-        TextView v = tv(initial, valueSize, cText, true);
-        v.setSingleLine(false);
-        v.setPadding(0, dp(4), 0, 0);
-        box.addView(v);
-        liveVals.put(label, v);
-        return box;
-    }
 
-    /** 三列 / 两列卡片行，等宽。 */
-    private void addTileRow(LinearLayout page, String... labels) {
-        LinearLayout row = new LinearLayout(ctx);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 0; i < labels.length; i++) {
-            LinearLayout box = tile(labels[i], "--", 22);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) lp.leftMargin = dp(12);
-            row.addView(box, lp);
+    // Interpolate only the displayed readings. Battery power uses watts
+    // internally so a W/kW change never changes the scale of the animation.
+    private final class NumericTransition implements View.OnAttachStateChangeListener {
+        private final TextView view;
+        private final String key;
+        private final android.animation.ValueAnimator animator =
+                android.animation.ValueAnimator.ofFloat(0f, 1f);
+        private String target = "";
+        private float from, to, shown = Float.NaN;
+
+        NumericTransition(TextView view, String key) {
+            this.view = view;
+            this.key = key;
+            view.addOnAttachStateChangeListener(this);
+            animator.setDuration(380);
+            animator.setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator());
+            animator.addUpdateListener(a -> {
+                float f = a.getAnimatedFraction();
+                shown = from + (to - from) * f;
+                // Even a one-point charge change gets a visible transition,
+                // without inventing fractional precision for the battery.
+                if ("电量".equals(key)) {
+                    view.setAlpha(.65f + .35f * Math.abs(2 * f - 1));
+                }
+                updateMeter();
+                showReading(view, key, f >= 1 ? target : format(shown));
+            });
         }
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rlp.topMargin = dp(12);
-        page.addView(row, rlp);
-    }
 
-    /** 占满一行的小卡片（长文本用）。 */
-    private void addFullTile(LinearLayout page, String label) {
-        LinearLayout box = tile(label, "--", 20);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(12);
-        page.addView(box, lp);
+        private void updateMeter() {
+            if ("电量".equals(key)) batteryLevel.display(shown);
+            if ("车速".equals(key)) speedLevel.display(shown);
+            if ("电池功率".equals(key)) flow.rate = Float.isFinite(shown)
+                    ? .45f + Math.min(1.7f, Math.abs(shown) / 35000f) : 0;
+        }
+
+        private String format(float n) {
+            if ("电量".equals(key)) return Math.round(n) + " %";
+            if ("车速".equals(key)) return String.format(Locale.US, "%.1f km/h", n);
+            if (!"电池功率".equals(key)) {
+                if (target.endsWith(" rpm")) return Math.round(n) + " rpm";
+                if (target.endsWith(" km")) return Math.round(n) + " km";
+                if (target.endsWith(" kW")) return String.format(Locale.US, "%.2f kW", n);
+                if (target.endsWith(" kWh")) return String.format(Locale.US, "%.1f kWh", n);
+                if (target.endsWith(" V")) return String.format(Locale.US, "%.1f V", n);
+                if (target.endsWith(" A")) return String.format(Locale.US,
+                        "电池电流".equals(key) ? "%+.1f A" : "%.1f A", n);
+                return target;
+            }
+            if (Math.abs(n) >= 1000) return String.format(Locale.US, "%+.2f kW", n / 1000);
+            int watts = Math.round(n);
+            return watts == 0 ? "0 W" : (watts > 0 ? "+" : "") + watts + " W";
+        }
+
+        void update(String text) {
+            if (text.equals(target)) return;
+            animator.cancel();
+            view.setAlpha(1f);
+            target = text;
+            int split = text.indexOf(' ');
+            try {
+                to = split < 1 ? Float.NaN : Float.parseFloat(text.substring(0, split));
+                if ("电池功率".equals(key) && text.endsWith(" kW")) to *= 1000;
+            } catch (NumberFormatException ignored) {
+                to = Float.NaN;
+            }
+            if (!Float.isFinite(shown) || !Float.isFinite(to) || shown == to
+                    || !view.isShown() || !android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                shown = to;
+                updateMeter();
+                showReading(view, key, text);
+                return;
+            }
+            // Never display a previous direction's sign under the new flow label.
+            from = ("电池功率".equals(key) || "电池电流".equals(key)) && shown * to < 0 ? 0 : shown;
+            animator.start();
+        }
+
+        @Override public void onViewAttachedToWindow(View v) {}
+        @Override public void onViewDetachedFromWindow(View v) {
+            if (animator.isStarted()) animator.end();
+        }
     }
 
     private void setVal(String label, String text) {
-        TextView t = liveVals.get(label);
-        if (t != null && !text.contentEquals(t.getText())) t.setText(text);
+        if (!soaReady && ("车速".equals(label) || "剩余里程".equals(label)
+                || "电量".equals(label) || "总里程".equals(label) || "挡位".equals(label))) text = "—";
+        List<TextView> views = liveAll.get(label);
+        if (views == null) return;
+        for (TextView t : views) {
+            if (t.getTag() instanceof NumericTransition) {
+                ((NumericTransition) t.getTag()).update(text);
+            } else {
+                showReading(t, label, text);
+            }
+        }
+    }
+
+    private void showReading(TextView t, String label, String text) {
+        if (text.contentEquals(t.getText())) return;
+        int unit = text.lastIndexOf(' ');
+        if (unit > 0 && t.getTag() instanceof NumericTransition && Character.isDigit(text.charAt(unit - 1))) {
+            android.text.SpannableString reading = new android.text.SpannableString(text);
+            reading.setSpan(new android.text.style.RelativeSizeSpan(("车速".equals(label) || "电量".equals(label)
+                    || "电池功率".equals(label)) ? .56f : .74f), unit, text.length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            t.setText(reading);
+        } else {
+            t.setText(text);
+        }
     }
 
     // ================================================================ 接口页：模块 -> 服务 -> 详细数据
@@ -1785,8 +2394,8 @@ public class Q07Plugin implements Plugin {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(8);
         box.setLayoutParams(lp);
-        box.addView(tv(title, 17, cText, true));
-        if (sub != null && !sub.isEmpty()) box.addView(tv(sub, 12, cSub, false));
+        box.addView(tv(title, 19, cText, true));
+        if (sub != null && !sub.isEmpty()) box.addView(tv(sub, 14, cSub, false));
         box.setOnClickListener(v -> action.run());
         apiPage.addView(box);
     }
@@ -1907,7 +2516,7 @@ public class Q07Plugin implements Plugin {
     }
 
     private void buildApiKeyGrid(List<ApiKey> keys) {
-        final int COLS = 3;
+        final int COLS = Math.max(1, Math.min(4, pageWidth / dp(190)));
         for (int start = 0; start < keys.size(); start += COLS) {
             LinearLayout row = new LinearLayout(ctx);
             row.setOrientation(LinearLayout.HORIZONTAL);
@@ -1931,7 +2540,7 @@ public class Q07Plugin implements Plugin {
                 box.setOrientation(LinearLayout.VERTICAL);
                 box.setBackground(round(cCard, ctrlSet != null ? cAccent : cBorder, 12));
                 box.setPadding(dp(12), dp(9), dp(12), dp(9));
-                TextView label = tv(ak.label, 10, cSub, false);
+                TextView label = tv(ak.label, 14, cSub, false);
                 label.setMaxLines(2);
                 box.addView(label);
                 TextView value = tv("—", 14, cText, true);
@@ -1941,7 +2550,7 @@ public class Q07Plugin implements Plugin {
                 value.setPadding(0, dp(2), 0, 0);
                 box.addView(value);
                 if (ak.desc != null && !ak.desc.isEmpty()) {
-                    TextView d = tv(ak.desc, 9, cOff, false);
+                    TextView d = tv(ak.desc, 14, cSub, false);
                     d.setMaxLines(1);
                     d.setEllipsize(android.text.TextUtils.TruncateAt.END);
                     box.addView(d);
@@ -2000,7 +2609,7 @@ public class Q07Plugin implements Plugin {
 
     private void setSheetTabStyle(TextView active, TextView inactive) {
         active.setBackground(round(cAccent, 0, 10));
-        active.setTextColor(Color.WHITE);
+        active.setTextColor(cBg);
         inactive.setBackground(round(cTabBg, cBorder, 10));
         inactive.setTextColor(cText);
     }
@@ -2371,7 +2980,7 @@ public class Q07Plugin implements Plugin {
 
     private void styleChip(TextView chip, boolean selected) {
         chip.setBackground(round(selected ? cAccent : cTabBg, selected ? 0 : cBorder, 10));
-        chip.setTextColor(selected ? Color.WHITE : cText);
+        chip.setTextColor(selected ? cBg : cText);
         chip.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
     }
 
@@ -2814,7 +3423,6 @@ public class Q07Plugin implements Plugin {
         tvPanelStatus = tv("", 15, cText, false);
         tvPanelStatus.setLineSpacing(dp(4), 1f);
         st.addView(tvPanelStatus);
-        page.addView(st);
 
         LinearLayout btnRow = hrow(st);
         addWide(btnRow, mkButton("显示面板", true), 1f);
@@ -2849,8 +3457,8 @@ public class Q07Plugin implements Plugin {
             sp.edit().putBoolean("panel", checked).apply();
             if (checked) panel.show(); else panel.hide();
         });
-        lay.addView(swPanel);
-        note(lay, "关掉后屏幕上不再显示数据面板（实时数据照常刷新）。");
+        st.addView(swPanel);
+        note(st, "关掉后屏幕上不再显示数据面板（实时数据照常刷新）。");
 
         swEdit = new Switch(ctx);
         styleSwitch(swEdit, "编辑布局（可拖动面板）");
@@ -2875,7 +3483,7 @@ public class Q07Plugin implements Plugin {
             camera.preconnect(preconnectMask());
             toast("已恢复默认布局");
         }));
-        page.addView(lay);
+        pair(page, st, lay);
     }
 
     private void syncPanelSwitch() {
@@ -2970,11 +3578,14 @@ public class Q07Plugin implements Plugin {
         final String[] modes = {"h", "none", "v", "hv"};
         final String[] modeLabels = {"水平镜像（像后视镜）— 默认", "不镜像（原样）", "垂直翻转", "水平 + 垂直（180°）"};
         final RadioGroup[] groups = new RadioGroup[2];
+        LinearLayout leftSide = column();
+        LinearLayout rightSide = column();
         String[] titles = {"左侧摄像头", "右侧摄像头"};
         final String[] mirKeys = {"mirror_left", "mirror_right"};
         for (int g = 0; g < 2; g++) {
             TextView lb = tv(titles[g], 15, cSub, false);
-            mir.addView(lb);
+            LinearLayout side = g == 0 ? leftSide : rightSide;
+            side.addView(lb);
             RadioGroup rg = new RadioGroup(ctx);
             rg.setOrientation(RadioGroup.VERTICAL);
             String curMode = sp.getString(mirKeys[g], "h");
@@ -2983,9 +3594,10 @@ public class Q07Plugin implements Plugin {
                 rb.setTag(modes[i]);
                 rg.addView(rb);
             }
-            mir.addView(rg);
+            side.addView(rg);
             groups[g] = rg;
         }
+        pair(mir, leftSide, rightSide);
         mir.addView(primary("应用镜像设置", v -> {
             String l = "h", r = "h";
             int i0 = groups[0].getCheckedRadioButtonId();
@@ -3018,7 +3630,6 @@ public class Q07Plugin implements Plugin {
             camera.preconnect(preconnectMask());
         });
         cam.addView(rgPre);
-        page.addView(cam);
 
         LinearLayout offd = card("转向灯灭后延迟关闭");
         note(offd, "转向灯是闪的，程序本身有闪烁去抖。这里配的是灭灯后再额外保留多久，避免连续变道时窗口来回闪。");
@@ -3036,7 +3647,7 @@ public class Q07Plugin implements Plugin {
             }
         });
         offd.addView(og);
-        page.addView(offd);
+        pair(page, cam, offd);
     }
 
     // ================================================================ 副驾屏页
@@ -3101,7 +3712,7 @@ public class Q07Plugin implements Plugin {
             return String.valueOf(x.loadLabel(pm)).compareToIgnoreCase(String.valueOf(y.loadLabel(pm)));
         });
 
-        final int COLS = 6;
+        final int COLS = Math.max(1, (pageWidth - dp(32)) / dp(116));
         LinearLayout row = null;
         int shown = 0;
         boolean sysHeaderAdded = false;
@@ -3118,11 +3729,12 @@ public class Q07Plugin implements Plugin {
                 row = new LinearLayout(ctx);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setPadding(0, dp(10), 0, 0);
+                row.setWeightSum(COLS);
                 grid.addView(row);
             }
             row.addView(iconCell(ri, pm));
             shown++;
-            if (shown % COLS == 0) row = null;
+            if (row.getChildCount() == COLS) row = null;
         }
         if (shown == 0) note(grid, "没查到可启动的应用。");
         page.addView(grid);
@@ -3160,10 +3772,11 @@ public class Q07Plugin implements Plugin {
 
         TextView tv = new TextView(ctx);
         tv.setText(String.valueOf(ri.loadLabel(pm)));
-        tv.setTextSize(11 * SCALE);
+        tv.setTextSize(14 * SCALE);
+        cell.setTooltipText(tv.getText());
         tv.setTextColor(cText);
         tv.setGravity(Gravity.CENTER);
-        tv.setMaxLines(1);
+        tv.setLines(2);
         tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
         tv.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -3685,14 +4298,15 @@ public class Q07Plugin implements Plugin {
         tvHudSniff.setTypeface(Typeface.MONOSPACE);
         tvHudSniff.setPadding(0, dp(6), 0, 0);
         hijack.addView(tvHudSniff);
-        TextView navTitle = tv("HUD 右侧导航提示（10001 数据）", 14, cText, true);
+        TextView navTitle = tv("10001 数据", 14, cSub, false);
         navTitle.setPadding(0, dp(10), 0, 0);
-        hijack.addView(navTitle);
+        LinearLayout navigation = card("HUD 右侧导航提示");
+        navigation.addView(navTitle);
         tvHudNav = tv("等待原车导航提示数据...\n（右侧箭头/距离不是图像帧，是 HUD/QNX 根据 10001 导航 JSON 自己绘制的；打开开关后抓到更新时显示）", 13, cSub, false);
         tvHudNav.setTypeface(Typeface.MONOSPACE);
         tvHudNav.setLineSpacing(dp(2), 1f);
-        hijack.addView(tvHudNav);
-        page.addView(hijack);
+        navigation.addView(tvHudNav);
+        pair(page, hijack, navigation);
 
 
         LinearLayout test = card("HUD 测试推流");
@@ -3882,6 +4496,9 @@ public class Q07Plugin implements Plugin {
     private static final String[] SOUND_SCENES = {"车外迎宾", "闭锁"};
 
     private void stopSound() {
+        previewRequest.incrementAndGet();
+        Process active = previewProcess.getAndSet(null);
+        if (active != null) active.destroyForcibly();
         android.media.MediaPlayer p = soundPlayer;
         soundPlayer = null;
         soundPreviewPath = null;
@@ -3893,40 +4510,75 @@ public class Q07Plugin implements Plugin {
         }
     }
 
-    private void previewSound(java.io.File f) {
-        stopSound();
+    private final java.util.concurrent.atomic.AtomicLong previewRequest = new java.util.concurrent.atomic.AtomicLong();
+    private final Object previewLock = new Object();
+    private final java.util.concurrent.atomic.AtomicReference<Process> previewProcess =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+    private void playPreviewOgg(File ogg, long request) {
         try {
+            if (previewRequest.get() != request) return;
             android.media.MediaPlayer p = new android.media.MediaPlayer();
             soundPlayer = p;
-            soundPreviewPath = f.getAbsolutePath();
             p.setAudioAttributes(new android.media.AudioAttributes.Builder()
                     .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
                     .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
             p.setOnCompletionListener(done -> { if (soundPlayer == done) stopSound(); });
             p.setOnErrorListener((bad, what, extra) -> {
-                if (soundPlayer == bad) { stopSound(); host.toast("试听失败：文件损坏或格式不受支持"); }
+                if (soundPlayer == bad) { stopSound(); host.toast("无法播放该音效"); }
                 return true;
             });
             p.setOnPreparedListener(ready -> {
-                if (soundPlayer == ready) {
+                if (soundPlayer == ready && previewRequest.get() == request) {
                     try { ready.start(); } catch (IllegalStateException e) { stopSound(); host.toast("无法开始试听"); }
                 }
             });
-            p.setDataSource(f.getAbsolutePath());
+            // MediaPlayer duplicates the descriptor. No preview files need to survive playback.
+            try (java.io.FileInputStream in = new java.io.FileInputStream(ogg)) {
+                p.setDataSource(in.getFD());
+            }
             p.prepareAsync();
-            host.toast("正在试听上传原声（车外播放使用转换后的 WEM）");
-        } catch (Exception e) { stopSound(); host.toast("试听失败：文件损坏、格式不受支持或已被移动"); }
+        } catch (Exception e) {
+            if (previewRequest.get() == request) { stopSound(); host.toast("试听失败，请检查转换后的音效"); }
+        } finally { ogg.delete(); }
     }
 
-    private void togglePreview(java.io.File f) {
-        if (f == null) return;
-        android.media.MediaPlayer p = soundPlayer;
-        if (p != null && f.getAbsolutePath().equals(soundPreviewPath)) {
-            stopSound();
-            host.toast("已停止试听");
-            return;
-        }
-        previewSound(f);
+    private void togglePreview(CustomSound sound) {
+        if (sound.id.equals(deletingSoundId)) return;
+        File wem = sound.wemFile;
+        if (wem == null || !wem.isFile()) {host.toast("找不到转换后的音效"); return;}
+        boolean same = wem.getAbsolutePath().equals(soundPreviewPath);
+        stopSound();
+        if (same) {host.toast("已停止试听"); return;}
+        soundPreviewPath = wem.getAbsolutePath();
+        final long request = previewRequest.incrementAndGet();
+        final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+        new Thread(() -> {
+            synchronized (previewLock) {
+                if (request != previewRequest.get()) return;
+                File temp = null;
+                try {
+                    File tool = findAndroidEncoder("wav2wem");
+                    if (tool == null) throw new java.io.IOException("wav2wem missing");
+                    temp = File.createTempFile("sound-preview-" + sound.id + "-", ".ogg", ctx.getCacheDir());
+                    runAndroidEncoder(new String[]{tool.getAbsolutePath(), "--preview",
+                            wem.getAbsolutePath(), temp.getAbsolutePath()}, temp.getParentFile(), request);
+                    if (temp.length() < 64) throw new java.io.IOException("empty preview");
+                    final File result = temp;
+                    if (!main.post(() -> playPreviewOgg(result, request))) result.delete();
+                } catch (Exception e) {
+                    if (temp != null) temp.delete();
+                    if (request != previewRequest.get()) return;
+                    Log.w(TAG, "WEM preview failed", e);
+                    main.post(() -> {
+                        if (previewRequest.get() == request) {
+                            stopSound();
+                            host.toast("无法读取转换后的音效，请检查文件和试听组件");
+                        }
+                    });
+                }
+            }
+        }, "Q07-WemPreview").start();
     }
 
     private volatile String soundAppliedGuest = "读取中…";
@@ -3945,17 +4597,15 @@ public class Q07Plugin implements Plugin {
     private static final String[] SOUND_BUILTIN_LABEL = {"空灵", "机械", "优雅", "灵力", "原木"};
     private volatile boolean soundRestoring;
 
-    // 自定义上传音效库：WAV 存在 custom/wav/<id>.wav，车机内转换出的 Wwise Vorbis 存在 custom/wem/<id>.wem。
+    // 上传和转换使用缓存，音效库仅保存 custom/wem/<id>.wem 和偏好记录。
     private static final File VEHICLE_SOUND_RES_DIR =
             new File("/resources/custormer/ivi/sounds/alarm_sounds/laotietiaoyin");
-    private static final String ANDROID_ENCODER_DIR = "/data/local/tmp/q07enc";
     private static final class CustomSound {
         final String id;
         final String name;
-        final File wavFile;
         final File wemFile;
-        CustomSound(String id, String name, File wavFile, File wemFile) {
-            this.id = id; this.name = name; this.wavFile = wavFile; this.wemFile = wemFile;
+        CustomSound(String id, String name, File wemFile) {
+            this.id = id; this.name = name; this.wemFile = wemFile;
         }
     }
     private final List<CustomSound> customSounds = new ArrayList<>();
@@ -4039,7 +4689,7 @@ public class Q07Plugin implements Plugin {
                 rememberOriginalIfBuiltin(1, lock);
             }
             soundNotice = failed ? "车辆回读失败，请点击刷新重试。" : "车辆回读完成。";
-            if (failed) {
+            if (failed && deletingSoundId == null) {
                 soundBusy = false;
                 soundBusyScene = -1;
                 soundRestoring = false;
@@ -4112,12 +4762,6 @@ public class Q07Plugin implements Plugin {
 
     // ================================================================ 自定义上传音效库
 
-    private File soundWavDir() {
-        File d = new File(host.pluginDir(), "custom/wav");
-        if (!d.isDirectory()) d.mkdirs();
-        return d;
-    }
-
     private File soundWemDir() {
         File d = new File(host.pluginDir(), "custom/wem");
         if (!d.isDirectory()) d.mkdirs();
@@ -4151,7 +4795,6 @@ public class Q07Plugin implements Plugin {
         synchronized (customSounds) {
             customSounds.clear();
             File wemDir = soundWemDir();
-            File wavDir = soundWavDir();
             File[] fs = wemDir.listFiles();
             if (fs != null) {
                 for (File f : fs) {
@@ -4159,10 +4802,7 @@ public class Q07Plugin implements Plugin {
                     if (!f.isFile() || !fn.endsWith(".wem")) continue;
                     String id = fn.substring(0, fn.length() - 4);
                     String name = sp.getString("custom_sound_name_" + id, id);
-                    if ("xiaoxin".equals(id) && "xiaoxin".equals(name)) name = "蜡笔小新 呱呱呱";
-                    File source = new File(wavDir, id + ".wav");
-                    if (!source.isFile()) source = new File(wavDir, id + ".mp3");
-                    customSounds.add(new CustomSound(id, name, source, f));
+                    customSounds.add(new CustomSound(id, name, f));
                 }
                 Collections.sort(customSounds, (a, b) -> {
                     long ta = sp.getLong("custom_sound_time_" + a.id, 0);
@@ -4174,69 +4814,72 @@ public class Q07Plugin implements Plugin {
         }
     }
 
-    /** 启动时清理没有对应 WEM 的孤儿源文件/偏好记录，以及旧“本地试听”遗留选择键；不动当前音效库。 */
+    // 仅清理没有对应 WEM 的名称和时间记录。
     private void cleanupOrphanSoundAssets() {
         File wemDir = soundWemDir();
-        File wavDir = soundWavDir();
         java.util.HashSet<String> keep = new java.util.HashSet<>();
         File[] wems = wemDir.listFiles();
-        if (wems != null) {
-            for (File f : wems) {
-                String fn = f.getName();
-                if (f.isFile() && fn.endsWith(".wem") && fn.length() > 4) keep.add(fn.substring(0, fn.length() - 4));
-            }
-        }
-        int removedSources = 0, removedPrefs = 0;
-        File[] sources = wavDir.listFiles();
-        if (sources != null) {
-            for (File f : sources) {
-                String fn = f.getName();
-                String lower = fn.toLowerCase(Locale.ROOT);
-                if (!f.isFile() || (!lower.endsWith(".wav") && !lower.endsWith(".mp3")) || fn.length() <= 4) continue;
-                String id = fn.substring(0, fn.length() - 4);
-                if (!keep.contains(id) && f.delete()) removedSources++;
-            }
+        if (wems == null) return;
+        for (File f : wems) {
+            String fn = f.getName();
+            if (f.isFile() && fn.endsWith(".wem") && fn.length() > 4) keep.add(fn.substring(0, fn.length() - 4));
         }
         SharedPreferences.Editor editor = sp.edit();
-        boolean prefChanged = false;
-        for (String key : new ArrayList<>(sp.getAll().keySet())) {
-            if (key.startsWith("custom_sound_name_")) {
-                if (!keep.contains(key.substring("custom_sound_name_".length()))) {
-                    editor.remove(key); removedPrefs++; prefChanged = true;
-                }
-            } else if (key.startsWith("custom_sound_time_")) {
-                if (!keep.contains(key.substring("custom_sound_time_".length()))) {
-                    editor.remove(key); removedPrefs++; prefChanged = true;
-                }
-            } else if ("local_sound_0".equals(key) || "local_sound_1".equals(key)) {
-                editor.remove(key); removedPrefs++; prefChanged = true;
+        int removed = 0;
+        for (String key : sp.getAll().keySet()) {
+            String prefix = key.startsWith("custom_sound_name_") ? "custom_sound_name_" : "custom_sound_time_";
+            if (!key.startsWith(prefix)) continue;
+            if (!keep.contains(key.substring(prefix.length()))) {
+                editor.remove(key);
+                removed++;
             }
         }
-        if (prefChanged) editor.commit();
-        if (removedSources > 0 || removedPrefs > 0) {
-            Log.i(TAG, "sound orphan cleanup sources=" + removedSources + " prefs=" + removedPrefs);
-        }
+        if (removed > 0) editor.apply();
     }
 
     private String runAndroidEncoder(String[] cmd, File workDir) throws Exception {
+        return runAndroidEncoder(cmd, workDir, null);
+    }
+
+    private String runAndroidEncoder(String[] cmd, File workDir, Long request) throws Exception {
+        if (request != null && request != previewRequest.get()) throw new java.util.concurrent.CancellationException();
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.directory(workDir);
         pb.redirectErrorStream(true);
         Process p = pb.start();
-        StringBuilder out = new StringBuilder();
-        try (java.io.InputStream in = p.getInputStream()) {
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                if (out.length() < 6000) out.append(new String(buf, 0, n, "UTF-8"));
+        // 持续排空输出管道，只保留前 6000 字节供错误诊断。
+        java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream();
+        try (java.io.InputStream stream = p.getInputStream()) {
+            if (request != null) {
+                previewProcess.set(p);
+                if (request != previewRequest.get()) throw new java.util.concurrent.CancellationException();
             }
+            Thread reader = new Thread(() -> {
+                byte[] buf = new byte[4096];
+                try {
+                    int n;
+                    while ((n = stream.read(buf)) != -1) {
+                        output.write(buf, 0, Math.min(n, 6000 - output.size()));
+                    }
+                } catch (java.io.IOException ignored) {
+                    // 超时终止时管道会关闭。
+                }
+            }, "q07-encoder-output");
+            reader.setDaemon(true);
+            reader.start();
+            try {
+                if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) throw new Exception("编码超时");
+                reader.join(1000);
+                String out = output.toString("UTF-8").trim();
+                if (p.exitValue() != 0) throw new Exception("编码器退出码 " + p.exitValue() + " " + out);
+                return out;
+            } finally {
+                if (p.isAlive()) p.destroyForcibly();
+            }
+        } finally {
+            if (request != null) previewProcess.compareAndSet(p, null);
+            if (p.isAlive()) p.destroyForcibly();
         }
-        if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
-            p.destroyForcibly();
-            throw new Exception("编码超时");
-        }
-        if (p.exitValue() != 0) throw new Exception(out.toString().trim());
-        return out.toString();
     }
 
     private static byte[] pcm16WavHeader(int rate, int channels, long dataLength) {
@@ -4431,10 +5074,7 @@ public class Q07Plugin implements Plugin {
         refreshSoundUiSoon();
     }
 
-    /**
-     * 获取车机本地转换程序。完整 carapp APK 把两个 arm64 ELF 作为 native libs 打包，
-     * 安装时解压到 applicationInfo.nativeLibraryDir，可直接执行；旧动态宿主调试环境才回退 adb 推送目录。
-     */
+    // 仅使用随 APK 安装的本地编码器。
     private File findAndroidEncoder(String name) {
         try {
             String nativeDir = ctx.getApplicationInfo().nativeLibraryDir;
@@ -4448,22 +5088,44 @@ public class Q07Plugin implements Plugin {
         } catch (Throwable t) {
             Log.w(TAG, "find bundled encoder " + name + ": " + t);
         }
-        File legacy = new File(ANDROID_ENCODER_DIR + "/bin/" + name);
-        return legacy.isFile() && legacy.canExecute() ? legacy : null;
+        return null;
+    }
+
+    private void registerSound(File staged, File dst, String id, String name) throws Exception {
+        String nameKey = "custom_sound_name_" + id;
+        String timeKey = "custom_sound_time_" + id;
+        synchronized (customSounds) {
+            if (sp.contains(nameKey) || sp.contains(timeKey)) throw new java.io.IOException("音效编号冲突");
+            // 移动失败时不能删除同名的已有文件。
+            java.nio.file.Files.move(staged.toPath(), dst.toPath());
+            boolean saved = false;
+            try {
+                saved = sp.edit().putString(nameKey, name)
+                        .putLong(timeKey, System.currentTimeMillis()).commit();
+                if (!saved) throw new java.io.IOException("无法保存音效记录");
+            } finally {
+                if (!saved) {
+                    if (!dst.delete() && dst.exists()) Log.e(TAG, "Cannot roll back WEM " + id);
+                    if (!sp.edit().remove(nameKey).remove(timeKey).commit()) Log.e(TAG, "Cannot roll back sound records " + id);
+                }
+            }
+        }
     }
 
     private void convertAndRegister(final String id, final String name, final File sourceFile, final String batch) {
         new Thread(() -> {
             synchronized (soundConvertLock) {
-                uploadNotice = "正在车机本地转换（aoTuV-6.03）：“" + name + "” …";
-                refreshSoundUiSoon();
                 File tmpDir = new File(ctx.getCacheDir(), "sound-enc-" + id + "-" + System.nanoTime());
+                File staged = null;
+                Throwable failure = null;
                 try {
+                    uploadNotice = "正在车机本地转换（aoTuV-6.03）：“" + name + "” …";
+                    refreshSoundUiSoon();
                     if (!tmpDir.mkdirs()) throw new Exception("无法创建临时目录");
                     File aotuv = findAndroidEncoder("aotuv_enc");
                     File wav2wem = findAndroidEncoder("wav2wem");
                     if (aotuv == null || wav2wem == null) {
-                        throw new Exception("车机本地转换器缺失：完整 APK 应内置 nativeLibraryDir/libaotuv_enc.so 与 libwav2wem.so；旧动态宿主调试包才需要运行 tools/q07-enc-setup.ps1");
+                        throw new Exception("安装包缺少本地音效转换器");
                     }
                     Log.i(TAG, "sound encoder paths: aotuv=" + aotuv.getAbsolutePath() + " wav2wem=" + wav2wem.getAbsolutePath());
                     File inputWav = sourceFile;
@@ -4487,27 +5149,24 @@ public class Q07Plugin implements Plugin {
                             "-o", wem.getAbsolutePath()}, tmpDir);
                     if (!wem.isFile() || wem.length() < 200) throw new Exception("WEM 封装失败 " + out2);
                     File dst = new File(soundWemDir(), id + ".wem");
-                    copyLocalFile(wem, dst);
-                    sp.edit().putString("custom_sound_name_" + id, name)
-                            .putLong("custom_sound_time_" + id, System.currentTimeMillis()).apply();
-                    Log.i(TAG, "sound converted on-device aoTuV id=" + id + " name=" + name + " wem=" + dst.length());
-                    finishSoundBatchItem(batch, name, true, null);
+                    try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.FileInputStream(wem))) {
+                        int riff = in.readInt();
+                        in.readInt(); // RIFF size
+                        if (riff != 0x52494646 || in.readInt() != 0x57415645)
+                            throw new java.io.IOException("WEM 文件头无效");
+                    }
+                    staged = File.createTempFile("q07-wem-" + id + "-", ".part", dst.getParentFile());
+                    java.nio.file.Files.copy(wem.toPath(), staged.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    registerSound(staged, dst, id, name);
                 } catch (Throwable t) {
-                    Log.w(TAG, "sound convert failed: " + t);
-                    // 失败时不留半成品：没有 WEM 的条目不会出现在音效库，源文件/偏好/可能的 WEM 都清掉。
-                    try { if (sourceFile != null && sourceFile.exists()) sourceFile.delete(); } catch (Throwable ignored) {}
-                    try {
-                        File partial = new File(soundWemDir(), id + ".wem");
-                        if (partial.exists()) partial.delete();
-                    } catch (Throwable ignored) {}
-                    try {
-                        sp.edit().remove("custom_sound_name_" + id)
-                                .remove("custom_sound_time_" + id).commit();
-                    } catch (Throwable ignored) {}
-                    finishSoundBatchItem(batch, name, false, t.getMessage());
+                    failure = t;
+                    Log.w(TAG, "sound convert failed", t);
                 } finally {
+                    if (staged != null) staged.delete();
+                    sourceFile.delete();
                     deleteLocalTree(tmpDir);
                 }
+                finishSoundBatchItem(batch, name, failure == null, failure == null ? null : failure.getMessage());
             }
         }, "q07-sound-convert-" + id).start();
     }
@@ -4556,37 +5215,94 @@ public class Q07Plugin implements Plugin {
         }, "q07-sound-deploy-" + cs.id).start();
     }
 
-    private boolean isCustomInUse(CustomSound cs) {
-        if (cs == null) return true;
-        String code = cs.id;
-        return ("210001-" + code).equals(soundAppliedGuest)
-                || ("210002-" + code).equals(soundAppliedLock);
+    private volatile String deletingSoundId;
+
+    private static boolean knownSoundState(int scene, String value) {
+        String prefix = soundScenePrefix(scene);
+        return "未设置".equals(value) || (value != null && value.startsWith(prefix) && value.length() > prefix.length());
+    }
+
+    private static boolean canRemoveSound(String id, String guest, String lock) {
+        return id.matches("u[a-z0-9]+") && knownSoundState(0, guest) && knownSoundState(1, lock)
+                && !(soundScenePrefix(0) + id).equals(guest) && !(soundScenePrefix(1) + id).equals(lock);
+    }
+
+    private boolean deleteEnabledFor(CustomSound cs) {
+        return !soundBusy && deletingSoundId == null && cs != null
+                && canRemoveSound(cs.id, soundAppliedGuest, soundAppliedLock);
+    }
+
+    private static void clearSoundFiles(File folder, String id, boolean staging) throws java.io.IOException {
+        File[] files = folder.listFiles();
+        if (files == null) throw new java.io.IOException("无法检查音效文件");
+        for (File file : files) {
+            String n = file.getName();
+            if (staging) {
+                if (n.startsWith("q07-wem-" + id + "-") && n.endsWith(".part"))
+                    java.nio.file.Files.deleteIfExists(file.toPath());
+            } else if (n.startsWith("sound-enc-" + id + "-")) {
+                try (java.util.stream.Stream<java.nio.file.Path> paths = java.nio.file.Files.walk(file.toPath())) {
+                    java.nio.file.Path[] tree = paths.sorted(java.util.Comparator.reverseOrder()).toArray(java.nio.file.Path[]::new);
+                    for (java.nio.file.Path path : tree) java.nio.file.Files.deleteIfExists(path);
+                }
+            } else if (n.startsWith("q07-upload-" + id + "-") || n.startsWith("sound-preview-" + id + "-")) {
+                java.nio.file.Files.deleteIfExists(file.toPath());
+            }
+        }
+    }
+
+    private void removeSoundEntry(CustomSound cs) throws java.io.IOException {
+        for (int scene = 0; scene < 2; scene++) {
+            File copy = new File(VEHICLE_SOUND_RES_DIR, soundScenePrefix(scene) + cs.id + ".wem");
+            java.nio.file.Files.deleteIfExists(copy.toPath());
+        }
+        clearSoundFiles(ctx.getCacheDir(), cs.id, false);
+        clearSoundFiles(cs.wemFile.getParentFile(), cs.id, true);
+        String nameKey = "custom_sound_name_" + cs.id;
+        String timeKey = "custom_sound_time_" + cs.id;
+        synchronized (customSounds) {
+            long time = sp.getLong(timeKey, 0);
+            boolean removed = false;
+            try {
+                if (!sp.edit().remove(nameKey).remove(timeKey).commit())
+                    throw new java.io.IOException("无法清除音效记录");
+                java.nio.file.Files.deleteIfExists(cs.wemFile.toPath());
+                removed = true;
+            } finally {
+                if (!removed && !sp.edit().putString(nameKey, cs.name).putLong(timeKey, time).commit())
+                    Log.w(TAG, "Cannot restore sound metadata");
+            }
+            customSounds.removeIf(item -> item.id.equals(cs.id));
+        }
     }
 
     private void confirmDeleteCustom(final CustomSound cs) {
-        if (soundBusy || cs == null) return;
-        if (isCustomInUse(cs)) {
-            host.toast("该音效正在用于迎宾或闭锁，不能删除");
-            return;
-        }
+        if (!deleteEnabledFor(cs)) return;
         android.app.Activity activity = host.activity();
         if (activity == null || activity.isFinishing()) {
             host.toast("界面不在前台，请重新打开后再删除");
             return;
         }
-        new android.app.AlertDialog.Builder(activity)
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(activity,
+                darkNow ? android.R.style.Theme_Material_Dialog_Alert : android.R.style.Theme_Material_Light_Dialog_Alert)
                 .setTitle("删除自定义音效")
-                .setMessage("将彻底删除“" + cs.name + "”的源文件（MP3/WAV）、WEM、厂商资源副本和音效库记录。\n\n删除后无法恢复，确定继续吗？")
+                .setMessage("确定删除“" + cs.name + "”吗？\n\n删除后无法恢复。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("删除", (d, w) -> deleteCustomSound(cs))
                 .show();
+        if (dialog.getWindow() != null) dialog.getWindow().setBackgroundDrawable(round(cCard, 0, 20));
+        dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).setTextColor(cAccent);
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setTextColor(
+                darkNow ? 0xFFFF8585 : 0xFFBF3038);
     }
 
     private void deleteCustomSound(final CustomSound cs) {
-        if (cs == null || soundBusy) return;
+        if (!deleteEnabledFor(cs)) return;
+        deletingSoundId = cs.id;
+        if (cs.wemFile.getAbsolutePath().equals(soundPreviewPath)) stopSound();
         soundBusy = true;
         soundBusyScene = -1;
-        uploadNotice = "正在彻底删除“" + cs.name + "” …";
+        uploadNotice = "正在删除音效…";
         refreshSoundUiSoon();
         new Thread(() -> {
             synchronized (soundConvertLock) {
@@ -4594,77 +5310,23 @@ public class Q07Plugin implements Plugin {
                     // 删除前重新向车辆回读，杜绝刚切换为在用但界面尚未刷新时的误删。
                     String guests = caReadLocalSp("KEY_SP_APPLIED_GUESTS_CODE");
                     String lock = caReadLocalSp("KEY_SP_APPLIED_LOCK_CODE");
-                    boolean inUse = ("210001-" + cs.id).equals(guests) || ("210002-" + cs.id).equals(lock);
-                    if (inUse) {
-                        uploadNotice = "“" + cs.name + "”正在被迎宾或闭锁使用，不能删除。请先切换到其他音效。";
-                        refreshSoundUiSoon();
-                        return;
-                    }
-                    stopSound();
-                    // 1) 先删除厂商资源目录中该 id 的全部场景副本。若副本由 ADB/shell 创建，
-                    //    app 在 sticky 目录里无权 unlink，此时立即中止，绝不先删本地造成半删除。
-                    File[] resFiles = VEHICLE_SOUND_RES_DIR.listFiles();
-                    if (resFiles != null) {
-                        String suffix = "-" + cs.id + ".wem";
-                        for (File f : resFiles) {
-                            String fn = f.getName();
-                            if (f.isFile() && (fn.equals(cs.id + ".wem") || fn.endsWith(suffix))) {
-                                f.delete();
-                            }
-                        }
-                    }
-                    boolean resGone = true;
-                    File[] resLeft = VEHICLE_SOUND_RES_DIR.listFiles();
-                    if (resLeft != null) {
-                        String suffixLeft = "-" + cs.id + ".wem";
-                        for (File f : resLeft) {
-                            if (f.isFile() && (f.getName().equals(cs.id + ".wem") || f.getName().endsWith(suffixLeft))) {
-                                resGone = false;
-                                break;
-                            }
-                        }
-                    }
-                    if (!resGone) {
-                        throw new Exception("厂商资源副本无删除权限（可能是之前由 ADB 创建的文件），本次未删除本地文件；请用 ADB 清理 /resources/.../laotietiaoyin/*-" + cs.id + ".wem 后重试");
-                    }
-                    // 2) 音效库 WAV / WEM。
-                    if (cs.wavFile != null && cs.wavFile.exists()) cs.wavFile.delete();
-                    if (cs.wemFile != null && cs.wemFile.exists()) cs.wemFile.delete();
-                    // 3) 转换临时目录（如有残留）。
-                    File[] cacheFiles = ctx.getCacheDir().listFiles();
-                    if (cacheFiles != null) {
-                        for (File f : cacheFiles) {
-                            if (f.getName().startsWith("sound-enc-" + cs.id + "-")) deleteLocalTree(f);
-                        }
-                    }
-                    // 4) SharedPreferences 中该 id 的全部记录（名称、时间及其他可能字段）。
-                    SharedPreferences.Editor editor = sp.edit();
-                    for (String key : new ArrayList<>(sp.getAll().keySet())) {
-                        if (key.contains(cs.id)) editor.remove(key);
-                    }
-                    editor.commit();
-                    // 5) 内存列表立即移除并重新扫描，校验没有任何残留。
-                    synchronized (customSounds) {
-                        for (int i = customSounds.size() - 1; i >= 0; i--) {
-                            if (customSounds.get(i).id.equals(cs.id)) customSounds.remove(i);
-                        }
-                    }
-                    loadCustomLibrary();
-                    boolean wavGone = cs.wavFile == null || !cs.wavFile.exists();
-                    boolean wemGone = cs.wemFile == null || !cs.wemFile.exists();
-                    boolean prefGone = true;
-                    for (String key : sp.getAll().keySet()) if (key.contains(cs.id)) { prefGone = false; break; }
-                    if (!wavGone || !wemGone || !prefGone) {
-                        throw new Exception("部分本地文件或记录未能删除（WAV=" + wavGone + " WEM=" + wemGone + " 记录=" + prefGone + "）");
-                    }
                     soundAppliedGuest = guests;
                     soundAppliedLock = lock;
-                    uploadNotice = "已彻底删除“" + cs.name + "”：本地 WAV/WEM、厂商资源副本、临时目录与偏好记录均已清理。";
-                    Log.i(TAG, "sound deleted id=" + cs.id + " name=" + cs.name);
+                    if (!knownSoundState(0, guests) || !knownSoundState(1, lock)) {
+                        uploadNotice = "无法确认车辆音效，请刷新后重试。";
+                        return;
+                    }
+                    if (!canRemoveSound(cs.id, guests, lock)) {
+                        uploadNotice = "该音效正在使用，无法删除。";
+                        return;
+                    }
+                    removeSoundEntry(cs);
+                    uploadNotice = "音效已删除。";
                 } catch (Throwable t) {
                     uploadNotice = "删除失败：" + t.getMessage();
-                    Log.w(TAG, "sound delete failed id=" + cs.id + " " + t);
+                    Log.w(TAG, "Sound deletion failed", t);
                 } finally {
+                    deletingSoundId = null;
                     soundBusy = false;
                     soundBusyScene = -1;
                     refreshSoundUiSoon();
@@ -4833,39 +5495,31 @@ public class Q07Plugin implements Plugin {
             String id = "u" + Long.toString(System.currentTimeMillis(), 36)
                     + Integer.toHexString((display + System.nanoTime()).hashCode());
             id = id.replaceAll("[^a-z0-9]", "");
-            File source = new File(soundWavDir(), id + (isMp3 ? ".mp3" : ".wav"));
-            byte[] buf = new byte[1 << 16];
-            long left = length;
-            java.io.FileOutputStream fo = new java.io.FileOutputStream(source);
-            try {
-                while (left > 0) {
-                    int n = in.read(buf, 0, (int)Math.min(buf.length, left));
-                    if (n < 0) break;
-                    fo.write(buf, 0, n);
-                    left -= n;
-                }
-                fo.flush();
-            } finally { fo.close(); }
-            if (left != 0) {
-                source.delete();
-                writeHttpResponse(out, 400, "text/plain", "失败：上传中断");
-                finishSoundBatchItem(batch, display, false, "上传中断");
-                return;
-            }
+            File source = null;
             String desc;
             try {
+                source = File.createTempFile("q07-upload-" + id + "-", isMp3 ? ".mp3" : ".wav", ctx.getCacheDir());
+                byte[] buf = new byte[1 << 16];
+                long left = length;
+                try (java.io.FileOutputStream fo = new java.io.FileOutputStream(source)) {
+                    while (left > 0) {
+                        int n = in.read(buf, 0, (int)Math.min(buf.length, left));
+                        if (n < 0) throw new java.io.IOException("上传中断");
+                        fo.write(buf, 0, n);
+                        left -= n;
+                    }
+                }
                 desc = isMp3 ? probeMp3(source) : SoundLibrary.describe(source);
-            }
-            catch (Exception e) {
-                source.delete();
-                writeHttpResponse(out, 400, "text/plain", "失败：不是可用的 " + (isMp3 ? "MP3" : "WAV") + "（" + e.getMessage() + "）");
-                finishSoundBatchItem(batch, display, false, "不是可用的 " + (isMp3 ? "MP3" : "WAV") + "：" + e.getMessage());
+                convertAndRegister(id, display, source, batch);
+                source = null; // 转换线程接管缓存
+            } catch (Exception e) {
+                finishSoundBatchItem(batch, display, false, e.getMessage());
+                writeHttpResponse(out, 400, "text/plain", "上传失败：" + e.getMessage());
                 return;
+            } finally {
+                if (source != null) source.delete();
             }
-            Log.i(TAG, "sound upload received id=" + id + " name=" + display + " bytes=" + source.length() + " " + desc);
-            sp.edit().putString("custom_sound_name_" + id, display).apply();
             writeHttpResponse(out, 200, "text/plain", "上传成功：" + display + "（" + desc + "）\n车机正在转换为 WEM，稍候在页面下方下拉选择。");
-            convertAndRegister(id, display, source, batch);
         } catch (Throwable t) {
             Log.w(TAG, "sound upload client: " + t);
         }
@@ -4922,7 +5576,8 @@ public class Q07Plugin implements Plugin {
         restore.setBackground(new RippleDrawable(ColorStateList.valueOf(cRipple),
                 round(Color.TRANSPARENT, 0, 10), null));
         restore.setContentDescription(SOUND_SCENES[scene] + "，恢复车机设置");
-        header.addView(restore, new LinearLayout.LayoutParams(-2, dp(46)));
+        LinearLayout.LayoutParams restoreLp = new LinearLayout.LayoutParams(-2, -2);
+        restoreLp.gravity = Gravity.END;
         final java.util.List<String> labels = new ArrayList<>();
         labels.add("选择音效");
         for (CustomSound cs : snapshot) labels.add(cs.name);
@@ -4960,7 +5615,8 @@ public class Q07Plugin implements Plugin {
         final android.widget.Spinner spinner = new android.widget.Spinner(ctx);
         spinner.setAdapter(adapter);
         spinner.setMinimumHeight(dp(52));
-        spinner.setBackgroundTintList(ColorStateList.valueOf(cAccent));
+        spinner.setBackgroundTintList(ColorStateList.valueOf(cSub));
+        spinner.setPopupBackgroundDrawable(round(cCard, cBorder, 16));
         int selected = 0;
         if (applied != null && applied.startsWith(prefix)) {
             String id = applied.substring(prefix.length());
@@ -4981,7 +5637,7 @@ public class Q07Plugin implements Plugin {
             @Override public void onNothingSelected(android.widget.AdapterView<?> p) {}
         });
         LinearLayout selector = new LinearLayout(ctx);
-        selector.setBackground(round(cBg, cBorder, 12));
+        selector.setBackground(round(cBg, 0, 14));
         selector.setPadding(dp(6), 0, dp(6), 0);
         selector.addView(spinner, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout controls = hrow(card);
@@ -4992,6 +5648,7 @@ public class Q07Plugin implements Plugin {
         refresh.setBackground(new RippleDrawable(ColorStateList.valueOf(cRipple),
                 round(darkNow ? 0x244C8DFF : 0x112563EB, 0, 12), null));
         controls.addView(refresh, new LinearLayout.LayoutParams(dp(82), dp(52)));
+        card.addView(restore, restoreLp);
         String status = scene == 0 ? soundStatus0 : soundStatus1;
         if (status != null && (status.contains("失败") || status.contains("找不到"))) {
             note(card, status.contains("找不到") ? "音效文件缺失，请重新上传" : "操作失败，请刷新后重试");
@@ -5010,7 +5667,7 @@ public class Q07Plugin implements Plugin {
         synchronized (customSounds) { snapshot = new ArrayList<>(customSounds); }
         list.removeAllViews();
 
-        boolean wide = ctx.getResources().getDisplayMetrics().widthPixels >= dp(820);
+        boolean wide = pageWidth >= dp(660);
         LinearLayout scenes = new LinearLayout(ctx);
         scenes.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
         list.addView(scenes, new LinearLayout.LayoutParams(-1, -2));
@@ -5056,18 +5713,18 @@ public class Q07Plugin implements Plugin {
                 LinearLayout.LayoutParams sep = new LinearLayout.LayoutParams(-1, dp(1));
                 sep.topMargin = dp(10);
                 lib.addView(divider, sep);
+                TextView soundName = tv(cs.name, 16, cText, true);
+                boolean compact = pageWidth < dp(380);
+                if (compact) lib.addView(soundName);
                 LinearLayout row = hrow(lib);
-                addWide(row, tv(cs.name, 16, cText, true), 1f);
-                row.addView(ghost("试听原声", v -> {
-                    if (cs.wavFile != null && cs.wavFile.isFile()) togglePreview(cs.wavFile);
-                    else host.toast("找不到源文件（MP3/WAV），仅可应用已转换的 WEM。");
-                }), new LinearLayout.LayoutParams(dp(104), -2));
-                final boolean inUse = isCustomInUse(cs);
-                final boolean deleteEnabled = !inUse && !soundBusy;
+                if (compact) row.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+                else addWide(row, soundName, 1f);
+                row.addView(ghost("试听", v -> togglePreview(cs)), new LinearLayout.LayoutParams(dp(104), -2));
+                final boolean deleteEnabled = deleteEnabledFor(cs);
                 Button deleteButton = ghost("删除", v -> confirmDeleteCustom(cs));
                 deleteButton.setEnabled(deleteEnabled);
-                deleteButton.setAlpha(deleteEnabled ? 1f : 0.35f);
-                deleteButton.setTextColor(deleteEnabled ? 0xFFEF4444 : 0xFF6B7280);
+                deleteButton.setAlpha(deleteEnabled ? 1f : 0.85f);
+                deleteButton.setTextColor(deleteEnabled ? (darkNow ? 0xFFFF8585 : 0xFFBF3038) : cSub);
                 LinearLayout.LayoutParams removeLp = new LinearLayout.LayoutParams(dp(86), -2);
                 removeLp.leftMargin = dp(8);
                 row.addView(deleteButton, removeLp);
@@ -5105,7 +5762,6 @@ public class Q07Plugin implements Plugin {
             applyPalette();
             rebuildUi();
         }));
-        page.addView(theme);
 
         // 屏幕
         LinearLayout scr = card("屏幕");
@@ -5133,7 +5789,7 @@ public class Q07Plugin implements Plugin {
             }
         }
         if (displays.length <= 1) note(scr, "当前只检测到 1 块屏。");
-        page.addView(scr);
+        pair(page, theme, scr);
 
         // 开机自启
         LinearLayout boot = card("开机自启");
@@ -5143,7 +5799,6 @@ public class Q07Plugin implements Plugin {
         swBoot.setOnCheckedChangeListener((b, checked) -> sp.edit().putBoolean("boot", checked).apply());
         boot.addView(swBoot);
         note(boot, "应用已注册开机广播并会拉起常驻服务；这里控制开机后是否自动预连摄像头。");
-        page.addView(boot);
 
         // 系统减负（诊断类服务开关）
         LinearLayout perf = card("系统减负");
@@ -5158,7 +5813,6 @@ public class Q07Plugin implements Plugin {
         perf.addView(swDiag);
         note(perf, "只停纯日志/诊断采集服务，不影响导航、语音、摄像头、HUD 等任何功能；"
                 + "关闭开关即恢复原厂状态，开机后自动按开关状态应用。");
-        page.addView(perf);
 
         // 调试（无线 ADB）
         LinearLayout dbg = card("调试（无线 ADB）");
@@ -5178,7 +5832,6 @@ public class Q07Plugin implements Plugin {
         addWide(adbRow, mkButton("关闭", false), 0.7f);
         adbRow.getChildAt(adbRow.getChildCount() - 1).setOnClickListener(v -> wirelessAdb(false));
         dbg.addView(ghost("刷新状态", v -> adbProbe()));
-        page.addView(dbg);
 
         // 保活
         LinearLayout keep = card("保活");
@@ -5187,7 +5840,7 @@ public class Q07Plugin implements Plugin {
         tvKeepState.setPadding(0, dp(6), 0, 0);
         keep.addView(tvKeepState);
         keep.addView(ghost("加入电池优化白名单", v -> requestIgnoreBattery()));
-        page.addView(keep);
+        pair(page, boot, keep);
 
         // 权限入口（干净安装后方便直接跳系统授权页）
         LinearLayout perm = card("权限");
@@ -5218,6 +5871,8 @@ public class Q07Plugin implements Plugin {
             }
         }));
         page.addView(perm);
+        page.addView(tv("高级工具", 19, cText, true));
+        pair(page, perf, dbg);
 
         // 关于
         LinearLayout about = card("关于");
@@ -6054,25 +6709,29 @@ public class Q07Plugin implements Plugin {
         setVal("充电状态", dir);
         setVal("电池电压", packVolt > 0 ? String.format(Locale.US, "%.1f V", packVolt) : "—");
         setVal("电池电流", packVolt > 0 ? String.format(Locale.US, "%+.1f A", bcuCurrent) : "—");
+        // BCU 电流为正只说明能量流入电池：车辆仍在行驶时判为能量回收，驻车时才判为充电。
+        boolean regenMove = !isCharging && speed >= 2 && bcuCurrent > 0.2f;
         String bcuDir = packVolt <= 0 ? "—"
-                : (bcuCurrent > 0.2f ? "充电" : (bcuCurrent < -0.2f ? "放电" : "静置"));
-        if (tvPackPowerLabel != null) {
-            String lbl = "电池功率" + (packVolt <= 0 || "—".equals(bcuDir) ? "" : " · " + bcuDir);
-            if (!lbl.contentEquals(tvPackPowerLabel.getText())) tvPackPowerLabel.setText(lbl);
-        }
+                : (bcuCurrent > 0.2f ? (regenMove ? "回收" : "充电")
+                : (bcuCurrent < -0.2f ? "放电" : "静置"));
         String bcuPowerText;
         if (packVolt <= 0) {
             bcuPowerText = "—";
         } else if (Math.abs(bcuPowerW) < 1f) {
             bcuPowerText = "0 W";
         } else if (Math.abs(bcuPowerW) >= 1000f) {
-            // 带正负号：+ 放电，- 充电（与 BCU[1] 电流符号一致）
+            // 带正负号：+ 充电，- 放电（与 BCU[1] 电流符号一致）
             bcuPowerText = String.format(Locale.US, "%+.2f kW", bcuPowerW / 1000f);
         } else {
             bcuPowerText = String.format(Locale.US, "%+d W", Math.round(bcuPowerW));
         }
         setVal("电池功率", bcuPowerText);
-        setVal("充放电方向", bcuDir);
+        if (flow != null) {
+            flow.display(bcuDir);
+        }
+        setVal("充放电方向", "—".equals(bcuDir) ? "暂无数据"
+                : "回收".equals(bcuDir) ? "能量回收"
+                : "静置".equals(bcuDir) ? bcuDir : "正在" + bcuDir);
         if (bcuRemainMin < 0 || bcuRemainMin >= 8190) {
             setVal("预计放电时间", "—");
         } else {
