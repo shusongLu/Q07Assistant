@@ -1,4 +1,4 @@
-﻿import java.util.Properties
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -30,13 +30,14 @@ val hasReleaseKey = keystorePropsFile.exists() && !keystoreProps.getProperty("st
 android {
     namespace = "com.lushu.q07car"
     compileSdk = 37
+    buildToolsVersion = "37.0.0"
 
     defaultConfig {
         applicationId = "com.changan.acscenter"
         minSdk = 30
         targetSdk = 30
-        versionCode = 42
-        versionName = "3.13"
+        versionCode = 43
+        versionName = "3.14"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -86,6 +87,8 @@ android {
             isDebuggable = false
             if (hasReleaseKey) {
                 signingConfig = signingConfigs.getByName("release")
+            } else if (providers.gradleProperty("testSigning").orNull == "true") {
+                signingConfig = signingConfigs.getByName("debug")
             }
         }
     }

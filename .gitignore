@@ -13,3 +13,5 @@ keystore.properties
 *.bks
 *.apk
 shots/
+
+.android-local/
