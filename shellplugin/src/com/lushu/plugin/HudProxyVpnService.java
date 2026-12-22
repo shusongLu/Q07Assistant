@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.util.Base64;
 import android.util.Log;
@@ -38,8 +39,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *    our local sink listener (port 10002) instead of the real HUD box.
  * 2. Relays our own composite WebSocket (127.0.0.1:10022) to the real HUD box
  *    through eth0 (SO_BINDTODEVICE + source 172.16.119.1).
- * 3. Uses the platform-signed helper app to toggle eth0 accept_local so the
- *    relay can talk to 172.16.119.2 while that address is also local on tun0.
+ * 3. Calls netd setProcSysNet directly (carapp is platform-signed and holds
+ *    NETWORK_STACK) to toggle eth0 accept_local so the relay can talk to
+ *    172.16.119.2 while that address is also local on tun0.
  */
 public final class HudProxyVpnService extends VpnService {
     private static final String TAG = "Q07HudBridge";
@@ -50,9 +52,6 @@ public final class HudProxyVpnService extends VpnService {
     public static final int CTRL_PORT = 10001;
     private static final String SRC_IP = "172.16.119.1";
     private static final String CTRL_SRC_IP = "172.16.117.1";
-    private static final String HELPER_PKG = "de.dsa.ford.otaflash";
-    private static final String HELPER_CLS = "de.dsa.ford.otaflash.CmdReceiver";
-    private static final String HELPER_ACTION = "com.lushu.q07nethelper.CMD";
     private static final String CH = "q07hudbridge";
     private static final int NID = 2;
     public static final int MODE_COMPOSITE = 0;
@@ -210,19 +209,8 @@ public final class HudProxyVpnService extends VpnService {
     }
 
     public static void resetAcceptLocal(Context ctx) {
-        if (ctx == null || isRunning()) return;
-        try {
-            Intent i = new Intent(HELPER_ACTION);
-            i.setClassName(HELPER_PKG, HELPER_CLS);
-            i.putExtra("cmd", "sysctl");
-            i.putExtra("family", 4);
-            i.putExtra("which", 1);
-            i.putExtra("ifname", "eth0");
-            i.putExtra("param", "accept_local");
-            i.putExtra("value", "0");
-            ctx.sendBroadcast(i);
-        } catch (Throwable ignored) {
-        }
+        if (isRunning()) return;
+        trySetAcceptLocalNetd(false);
     }
 
     @Override public IBinder onBind(Intent intent) {
@@ -375,28 +363,59 @@ public final class HudProxyVpnService extends VpnService {
     // ---------------------------------------------------------------- helper + sysctl
 
     private boolean setAcceptLocal(boolean on) {
-        try {
-            Intent i = new Intent(HELPER_ACTION);
-            i.setClassName(HELPER_PKG, HELPER_CLS);
-            i.putExtra("cmd", "sysctl");
-            i.putExtra("family", 4);
-            i.putExtra("which", 1);
-            i.putExtra("ifname", "eth0");
-            i.putExtra("param", "accept_local");
-            i.putExtra("value", on ? "1" : "0");
-            sendBroadcast(i);
-        } catch (Throwable t) {
-            Log.w(TAG, "helper broadcast: " + t);
+        if (!on) {
+            trySetAcceptLocalNetd(false);
+            return true;
         }
-        if (!on) return true;
         String want = "1";
-        long end = System.currentTimeMillis() + 1200;
+        long end = System.currentTimeMillis() + 3000;
         while (System.currentTimeMillis() < end) {
-            if (want.equals(readSysctl())) return true;
-            try { Thread.sleep(25); } catch (Throwable ignored) {}
+            if (trySetAcceptLocalNetd(true) && want.equals(readSysctl())) return true;
+            try { Thread.sleep(100); } catch (Throwable ignored) {}
         }
         Log.w(TAG, "accept_local read=" + readSysctl());
         return false;
+    }
+
+    /** 直接通过 netd 设置 eth0 accept_local；依赖平台签名授予的 NETWORK_STACK。 */
+    private static boolean trySetAcceptLocalNetd(boolean on) {
+        try {
+            IBinder netd = getNetdBinder();
+            if (netd == null) {
+                Log.w(TAG, "netd not found");
+                return false;
+            }
+            Parcel d = Parcel.obtain(), r = Parcel.obtain();
+            try {
+                d.writeInterfaceToken("android.net.INetd");
+                d.writeInt(4);       // AF_INET
+                d.writeInt(1);       // which = conf
+                d.writeString("eth0");
+                d.writeString("accept_local");
+                d.writeString(on ? "1" : "0");
+                boolean tr = netd.transact(18, d, r, 0);
+                try {
+                    r.readException();
+                } catch (Throwable ex) {
+                    Log.w(TAG, "netd setProcSysNet ex=" + ex);
+                    return false;
+                }
+                Log.i(TAG, "netd accept_local=" + (on ? 1 : 0) + " tr=" + tr);
+                return tr;
+            } finally {
+                d.recycle();
+                r.recycle();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "netd setProcSysNet: " + t);
+            return false;
+        }
+    }
+
+    private static IBinder getNetdBinder() throws Exception {
+        Class<?> sm = Class.forName("android.os.ServiceManager");
+        Method m = sm.getMethod("getService", String.class);
+        return (IBinder) m.invoke(null, "netd");
     }
 
     private static String readSysctl() {

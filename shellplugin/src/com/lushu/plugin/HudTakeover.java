@@ -132,6 +132,8 @@ final class HudTakeover {
     private volatile boolean running = true;
     private volatile float brightness;
     private volatile int cameraSide;
+    /** 当前 HUD 实际切换到的摄像头侧；未收到该侧首帧前保持 0（仪表布局）。 */
+    private int activeSide;
     private volatile int powerX, powerY, badgeX, badgeY;
     private int drawnPowerX = Integer.MIN_VALUE, drawnPowerY, drawnBadgeX, drawnBadgeY;
     private int camDstSide;
@@ -379,7 +381,7 @@ final class HudTakeover {
             int outRowBytes = W * 2;
             byte[] tx = new byte[16 + frame.length];
 
-            long deadline = System.currentTimeMillis() + 7000;
+            long deadline = System.currentTimeMillis() + 15000;
             while (running) {
                 Socket cand = new Socket();
                 socket = cand;
@@ -435,7 +437,13 @@ final class HudTakeover {
 
             while (running) {
                 long genAtStart = wakeGen;
-                int side = cameraSide;
+                int requested = cameraSide;
+                // 打灯后等摄像头真正渲染出帧再切换 HUD 布局；未预连的一侧连接期间保持功率仪表，
+                // 避免左侧画面还没出来 HUD 就提前变成摄像头布局。
+                if (requested != activeSide) {
+                    if (requested == 0 || activeSide != 0) activeSide = 0;
+                }
+                int side = activeSide;
                 int px = powerX, py = powerY, bx = badgeX, by = badgeY;
                 long pver;
                 float kw;
@@ -496,9 +504,15 @@ final class HudTakeover {
                 }
                 if (cf != null) {
                     try {
-                        if (cf.side == side && side != 0 && camera != null) {
+                        if (cf.side == requested && requested != 0 && camera != null) {
                             if (encodeCamera(cf.bmp, cf.side)) {
                                 camDstSide = cf.side;
+                                if (activeSide != cf.side) {
+                                    // 首帧已真正出图：下一轮重新铺左侧原车画面 + 摄像头 + 角标
+                                    activeSide = cf.side;
+                                    Log.i(TAG, "HUD camera switch side=" + cf.side);
+                                    continue;
+                                }
                                 writeBitmap(frame, outRowBytes, camDst, CAM_X, 0);
                                 writeOverlay(frame, outRowBytes, side, px, py, bx, by);
                                 sentCam++;

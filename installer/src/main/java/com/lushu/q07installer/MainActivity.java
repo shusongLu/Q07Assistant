@@ -141,7 +141,7 @@ public final class MainActivity extends Activity {
         TextView title = label(getString(R.string.app_name), 20, INK, true);
         title.setPadding(dp(10), 0, 0, 0);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-        header.addView(label("v1.4", 13, SUB, false));
+        header.addView(label("v1.5", 13, SUB, false));
         add(root, header, 0);
 
         LinearLayout hero = group(false);
@@ -151,7 +151,7 @@ public final class MainActivity extends Activity {
         hero.setBackground(surface);
         hero.setPadding(dp(20), dp(18), dp(20), dp(17));
         hero.addView(label("Q07 车机助手", 22, Color.WHITE, true));
-        hero.addView(label("内置版本 v3.15   ·   通过手机热点安装", 13, 0xffbcf3e6, false));
+        hero.addView(label("内置版本 v3.16   ·   通过手机热点安装", 13, 0xffbcf3e6, false));
         android.widget.ImageView link = new android.widget.ImageView(this);
         link.setImageResource(R.drawable.install_link);
         hero.addView(link, -1, dp(84));
@@ -365,6 +365,14 @@ public final class MainActivity extends Activity {
             appendLog("推送完成，执行 pm install -r …");
             String out = client.exec("pm install -r /data/local/tmp/q07_carapp.apk", 120000).trim();
             appendLog("pm install: " + (out.isEmpty() ? "(无输出)" : out));
+            if (!out.contains("Success")
+                    && (out.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE")
+                    || out.contains("signatures do not match"))) {
+                appendLog("检测到旧版签名不一致，卸载旧版 carapp 后重装（会清除车机端设置）…");
+                client.exec("pm uninstall " + CARAPP_PKG, 60000);
+                out = client.exec("pm install /data/local/tmp/q07_carapp.apk", 120000).trim();
+                appendLog("pm install: " + (out.isEmpty() ? "(无输出)" : out));
+            }
             if (!out.contains("Success")) {
                 throw new Exception("安装失败: " + out);
             }
@@ -373,23 +381,13 @@ public final class MainActivity extends Activity {
             if (!ver.isEmpty()) appendLog("车机已装版本: " + ver.replace('\n', ' '));
             setProgress(82, "正在授予权限（悬浮窗 / WRITE_SECURE_SETTINGS）…");
             try {
-                long nhTotal = -1;
-                try (AssetFileDescriptor afd = getAssets().openFd("nethelper.apk")) {
-                    nhTotal = afd.getLength();
-                } catch (Throwable ignored) {
+                String oldHelper = client.exec(
+                        "pm list packages de.dsa.ford.otaflash", 15000).trim();
+                if (oldHelper.contains("package:de.dsa.ford.otaflash")) {
+                    client.exec("pm uninstall de.dsa.ford.otaflash", 60000);
+                    appendLog("已清理旧版 HUD helper (de.dsa.ford.otaflash)");
                 }
-                try (InputStream nh = getAssets().open("nethelper.apk")) {
-                    client.syncSend("/data/local/tmp/q07_nethelper.apk", nh, nhTotal, (sent, all) -> {});
-                }
-                appendLog("Installing HUD bridge helper nethelper.apk ...");
-                String nhOut = client.exec("pm install -r /data/local/tmp/q07_nethelper.apk", 60000).trim();
-                appendLog("pm install nethelper: " + (nhOut.isEmpty() ? "(no output)" : nhOut));
-                safeExec(client, "rm -f /data/local/tmp/q07_nethelper.apk");
-                if (!nhOut.contains("Success")) {
-                    appendLog("WARN: nethelper install failed; HUD composite display will not work");
-                }
-            } catch (Throwable t) {
-                appendLog("WARN: nethelper install error: " + t.getMessage());
+            } catch (Throwable ignored) {
             }
             safeExec(client, "pm grant " + CARAPP_PKG + " android.permission.WRITE_SECURE_SETTINGS");
             safeExec(client, "appops set " + CARAPP_PKG + " SYSTEM_ALERT_WINDOW allow");
