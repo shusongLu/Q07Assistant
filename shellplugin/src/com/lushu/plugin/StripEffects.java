@@ -64,7 +64,7 @@ final class StripEffects {
         float remaining = 1 - (now - trailAt) / 300f;
         boolean ghost = !charging && remaining > 0 && Math.abs(trail) > Math.abs(length);
         if (ghost) {
-            p.setColor(trail < 0 ? EnergyStrip.GREEN : EnergyStrip.BLUE);
+            p.setColor(trail < 0 ? PowerDisplay.GREEN : PowerDisplay.BLUE);
             p.setAlpha((int)(95 * remaining));
             float tip = end + (start + trail - end) * remaining;
             c.drawRect(Math.min(end, tip), 85, Math.max(end, tip), 89, p);
@@ -102,7 +102,8 @@ final class StripEffects {
                 c.restore();
             }
             p.setColor(0xffe7ffff);
-            c.drawRect(end - 1, 84, end + 1, 90, p);
+            if (charging) c.drawCircle(end, 87, 3.5f, p);
+            else c.drawRect(end - 1, 84, end + 1, 90, p);
         }
         float flash = Math.max(0, 1 - (now - crossing) / 240f);
         if (!charging) {

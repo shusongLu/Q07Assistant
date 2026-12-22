@@ -326,8 +326,6 @@ public class Q07Plugin implements Plugin {
     private final List<SheetWidget> sheetWidgets = new ArrayList<>();
     private final long[] sheetSendArmedAt = new long[]{0};
 
-    private final java.util.concurrent.ConcurrentHashMap<String, String> caDrive =
-            new java.util.concurrent.ConcurrentHashMap<>();
     private volatile IBinder caBinder;
     private volatile boolean caOk;
     private volatile IBinder caBinder2;
@@ -6213,23 +6211,27 @@ public class Q07Plugin implements Plugin {
                     onUnlocked();
                 }
                 // 只有帮我方页面/悬浮面板/副驾投屏真正显示时才轮询数据和刷新 UI；
-                // 后台只保留 HUD 接管所需的 BCU_OPER/车速回调，转向灯回调独立运行。
+                // 后台 HUD 只读取功率和区分外接充电所需的信号。
                 boolean uiActive = dataUiActive();
                 if (soa == null && (uiActive || HudTakeover.isRunning())) initSoa();
                 syncSoaSubscriptions();
-                if (uiActive) {
+                boolean hudActive = HudTakeover.isRunning();
+                if (uiActive || hudActive) {
                     if (soaReady) {
                         long mono = android.os.SystemClock.elapsedRealtime();
                         // 回调正常时把 SOA 轮询降为 2 秒兜底；未收到回调前保持 500ms 轮询。
                         if (!soaEventSeen || mono - soaLastPollAt >= 2000L) {
                             soaLastPollAt = mono;
-                            poll();
+                            poll(!uiActive);
                         }
                     }
                     caMaybeBind();
                     caRead();
-                    camFrames = camera == null ? -1 : camera.frames();
-                    ui.post(this::render);
+                    if (hudActive) publishHudPower();
+                    if (uiActive) {
+                        camFrames = camera == null ? -1 : camera.frames();
+                        ui.post(this::render);
+                    }
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "loop: " + t);
@@ -6477,8 +6479,13 @@ public class Q07Plugin implements Plugin {
         }
     }
 
-    private void poll() {
+    private static boolean hudSignal(int id) {
+        return id == ID_BCU_OPER || id == ID_PT_LAMP || id == ID_GEAR_POSN || id == ID_ENG_THML;
+    }
+
+    private void poll(boolean hudOnly) {
         for (int id : SOA_POLL_IDS) {
+            if (hudOnly && !hudSignal(id)) continue;
             int[] a = read(id);
             if (a != null) applySoaValue(id, a);
         }
@@ -6804,7 +6811,7 @@ public class Q07Plugin implements Plugin {
         // 仅为可见页面和悬浮窗已选指标取数；接口详细页只取该服务的 key。
         java.util.LinkedHashSet<String> keys = new java.util.LinkedHashSet<>();
         boolean stripActive = panel != null && (panel.isShown() || panel.isAuxShown());
-        boolean base = uiVisible || stripActive;
+        boolean base = uiVisible || stripActive || HudTakeover.isRunning();
         if (stripActive || (uiVisible && curTab == 2)) keys.add(PANEL_TEMP_KEY);
         if (base) {
             keys.add("vehicle.drive.totalCurrent");
@@ -6846,6 +6853,7 @@ public class Q07Plugin implements Plugin {
             if (arr == null) return;
 
             float temp = Float.NaN;
+            String currentValue = null, voltageValue = null;
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.optJSONObject(i);
                 if (o == null) continue;
@@ -6853,7 +6861,8 @@ public class Q07Plugin implements Plugin {
                 String v = o.optString("value");
                 boolean ok = o.optInt("status", 1) == 0;
                 if (ok && k != null && !k.isEmpty()) {
-                    caDrive.put(k, v);
+                    if ("vehicle.drive.totalCurrent".equals(k)) currentValue = v;
+                    if ("vehicle.drive.totalVoltage".equals(k)) voltageValue = v;
                     if (PANEL_TEMP_KEY.equals(k)) temp = panelNumber(v, -50, 100);
                 }
                 if (detailSet != null && k != null && detailSet.contains(k)) {
@@ -6863,12 +6872,11 @@ public class Q07Plugin implements Plugin {
             panelTemp = temp;
             panelCaAt = android.os.SystemClock.elapsedRealtime();
             if (!base) return;
-            float cur = Float.NaN, volt = Float.NaN;
-            try {
-                cur = Float.parseFloat(caDrive.get("vehicle.drive.totalCurrent"));
-                volt = Float.parseFloat(caDrive.get("vehicle.drive.totalVoltage"));
-            } catch (Throwable ignored) {}
-            if (Float.isNaN(cur) || Float.isNaN(volt)) return;
+            // 不拼接不同批次的电压、电流，也不为旧读数刷新时间戳。
+            if (currentValue == null || voltageValue == null) return;
+            float cur = Float.parseFloat(currentValue);
+            float volt = Float.parseFloat(voltageValue);
+            if (!Float.isFinite(cur) || !Float.isFinite(volt)) return;
             if (Math.abs(cur) < 0.05f) cur = 0f;
             caCurrent = cur;
             caVoltage = volt;
@@ -6990,9 +6998,7 @@ public class Q07Plugin implements Plugin {
             if (first) {
                 Log.i(TAG, "SOA callback active id=0x" + Integer.toHexString(id));
             }
-            if (HudTakeover.isRunning() && (id == ID_BCU_OPER || id == ID_VEH_SPD)) {
-                HudTakeover.updatePower(bcuPowerW, currentBcuDir());
-            }
+            if (HudTakeover.isRunning() && hudSignal(id)) publishHudPower();
             // 后台没有数据页/悬浮面板时不刷新 UI；HUD 功率在上面已单独更新。
             if (dataUiActive()) {
                 // 节流合并：最多约每 40ms 刷新一次界面，连续高频事件不会互相推迟。
@@ -7029,7 +7035,7 @@ public class Q07Plugin implements Plugin {
     /**
      * 按当前可见状态动态订阅 SOA 事件：
      * - 数据页/悬浮面板/副驾屏可见：订阅全部数据项；
-     * - 仅 HUD 接管常驻：只订阅 BCU_OPER（输出功率）和车速；
+     * - 仅 HUD 接管常驻：电池功率、电量、挡位和发动机转速；
      * - 屏幕关闭或全部关闭：全部取消订阅（转向灯走独立 CA 事件，不受影响）。
      */
     private void syncSoaSubscriptions() {
@@ -7041,7 +7047,7 @@ public class Q07Plugin implements Plugin {
             int active = 0;
             for (int i = 0; i < SOA_EVENT_IDS.length; i++) {
                 int id = SOA_EVENT_IDS[i];
-                boolean want = full || (hud && (id == EV_BCU_OPER || id == EV_VEH_SPD));
+                boolean want = full || (hud && hudSignal(soaReadIdForEvent(id)));
                 if (want == soaEventSubscribed[i]) {
                     if (want) active++;
                     continue;
@@ -7067,6 +7073,28 @@ public class Q07Plugin implements Plugin {
     // ================================================================ 渲染
 
     /** BCU 电流为正只说明能量流入电池：车辆仍在行驶时判为能量回收，驻车时才判为充电。 */
+    private boolean externalCharging(long tick, int engineRpm) {
+        return gearInvalid == 0 && fresh(tick, panelGearAt) && gear == 1 && engineRpm == 0
+                && caOk && fresh(tick, panelChargeAt) && caCurrent > .5f && caVoltage > 0;
+    }
+
+    private float displayKw(long tick, boolean plugged) {
+        if (plugged) return caVoltage * caCurrent / 1000f;
+        return fresh(tick, panelPowerAt) && packVolt > 0 ? bcuPowerW / 1000f : Float.NaN;
+    }
+
+    private int displaySoc(long tick) {
+        return fresh(tick, panelSocAt) && soc >= 0 && soc <= 100 ? soc : -1;
+    }
+
+    private void publishHudPower() {
+        long tick = android.os.SystemClock.elapsedRealtime();
+        EngineSample engine = engineSample;
+        int rpm = soaReady && fresh(tick, engine.at) ? engine.actual : -1;
+        boolean plugged = externalCharging(tick, rpm);
+        HudTakeover.updatePower(displayKw(tick, plugged), plugged, rpm > 0, displaySoc(tick));
+    }
+
     private String currentBcuDir() {
         if (packVolt <= 0) return "—";
         boolean isCharging = charging || (caOk && caCurrent > 0.5f);
@@ -7112,7 +7140,6 @@ public class Q07Plugin implements Plugin {
             bcuPowerText = String.format(Locale.US, "%+d W", Math.round(bcuPowerW));
         }
         setVal("电池功率", bcuPowerText);
-        HudTakeover.updatePower(bcuPowerW, bcuDir);
         if (flow != null) {
             flow.display(bcuDir);
         }
@@ -7177,14 +7204,12 @@ public class Q07Plugin implements Plugin {
                 return;
             }
             boolean gearOk = gearInvalid == 0 && fresh(tick, panelGearAt);
-            boolean plugged = gearOk && gear == 1 && caOk && fresh(tick, panelChargeAt)
-                    && caCurrent > 0.5f && caVoltage > 0 && engineRpm == 0;
-            float kw = plugged ? caVoltage * caCurrent / 1000f
-                    : fresh(tick, panelPowerAt) && packVolt > 0 ? bcuPowerW / 1000f : Float.NaN;
+            boolean plugged = externalCharging(tick, engineRpm);
+            float kw = displayKw(tick, plugged);
             boolean packOk = fresh(tick, panelPowerAt) && packVolt > 0;
             boolean caFresh = fresh(tick, panelCaAt);
             panel.update(kw, packOk && bcuEnergyX10 >= 0 && bcuEnergyX10 < 1000 ? bcuEnergyX10 / 10f : Float.NaN,
-                    caFresh ? panelTemp : Float.NaN, fresh(tick, panelSocAt) ? soc : -1,
+                    caFresh ? panelTemp : Float.NaN, displaySoc(tick),
                     engineRpm, plugged,
                     (gearOk && gear == 2) || (camera != null && camera.activeSide() != 0));
         }

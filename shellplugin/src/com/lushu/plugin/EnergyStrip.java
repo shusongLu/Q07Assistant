@@ -8,8 +8,7 @@ import android.view.animation.AnimationUtils;
 /** 电池流入为正。温度和转速共用右栏，数字与单位整体居中。 */
 final class EnergyStrip extends View {
     private static final float CELL = 430f / 3;
-    static final int BLUE = 0xff64c6ff, GREEN = 0xff45f2b3;
-    private static final int WHITE = 0xfff1f7ff, MUTED = 0xffa6b6c9, AMBER = 0xffffb95d;
+    private static final int WHITE = 0xfff1f7ff, MUTED = PowerDisplay.MUTED, AMBER = 0xffffb95d;
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final StripEffects fx = new StripEffects();
     private final Path clip = new Path();
@@ -26,6 +25,7 @@ final class EnergyStrip extends View {
     private boolean charging, motor, full;
     private long switchAt = -10000, warningAt = -10000;
     private int warning;
+    private String powerText = "—";
     private final Reading power = new Reading(), energy = new Reading(), temp = new Reading(),
             rpm = new Reading(), soc = new Reading();
 
@@ -52,14 +52,14 @@ final class EnergyStrip extends View {
             return from + (target - from) * t * t * (3 - 2 * t);
         }
 
-        String format(long now, boolean integer, boolean signed) {
+        String format(long now, boolean integer) {
             float value = at(now);
             int n = Float.isFinite(value) ? Math.round(value * (integer ? 1 : 10)) : Integer.MIN_VALUE;
             if (n != last) {
                 last = n;
                 if (n == Integer.MIN_VALUE) text = "—";
                 else if (integer) text = Integer.toString(n);
-                else text = (n < 0 ? "-" : signed && n > 0 ? "+" : "")
+                else text = (n < 0 ? "-" : "")
                         + Math.abs(n) / 10 + "." + Math.abs(n) % 10;
             }
             return text;
@@ -95,10 +95,8 @@ final class EnergyStrip extends View {
         long now = AnimationUtils.currentAnimationTimeMillis();
         boolean changed = charging != plugged;
         if (changed || !Float.isFinite(kw)) fx.reset();
-        if (changed) power.set(0, now, 0);
         charging = plugged;
-        // 接近零点时使用滞回，避免待机噪声反复点亮双向功率条。
-        if (Math.abs(kw) < (power.target == 0 ? .10f : .05f)) kw = 0;
+        if (Float.compare(kw, power.target) != 0) powerText = PowerDisplay.value(kw);
         if (motor != (engineRpm > 0)) {
             motor = engineRpm > 0;
             switchAt = engineRpm < 0 ? -10000 : now;
@@ -110,7 +108,7 @@ final class EnergyStrip extends View {
         else if (next < warning || (full && !filled)) warningAt = -10000;
         warning = next;
         full = filled;
-        changed |= power.set(kw, now, charging ? 400 : 160);
+        changed |= power.set(kw, now, changed || charging ? 0 : 160);
         changed |= energy.set(kwh, now, 700);
         changed |= temp.set(temperature, now, 900);
         changed |= soc.set(level < 0 ? Float.NaN : level, now, 700);
@@ -138,7 +136,7 @@ final class EnergyStrip extends View {
         p.setShader(null);
 
         float kw = power.at(now);
-        int tone = charging ? 0xff41f5ec : kw >= .05f ? GREEN : kw <= -.05f ? BLUE : MUTED;
+        int tone = PowerDisplay.color(power.target, charging);
         int battery = warning == 2 ? 0xffff796f : warning == 1 ? AMBER : WHITE;
         if (tone != MUTED) {
             float powerLevel=Math.min(1,Math.abs(kw)/100f);
@@ -153,15 +151,15 @@ final class EnergyStrip extends View {
         }
         float t = Math.min(1, (now - switchAt) / 300f);
         if (motor) fx.halo(c, CELL*2.5f, 0, 84, AMBER, .13f + .25f * Math.max(0, 1-(now-switchAt)/1100f));
-        cell(c, power.format(now, false, true), "kW", 0, 40, tone, 1, 0);
-        cell(c, energy.format(now, false, false), "kWh", 1, 36, battery, 1, 0);
+        cell(c, powerText, "kW", 0, 40, tone, 1, 0);
+        cell(c, energy.format(now, false), "kWh", 1, 36, battery, 1, 0);
         float mix = motor ? t : 1-t;
-        if (mix < 1) cell(c, temp.format(now, false, false), "°C", 2, 36, WHITE, 1-mix, -14*mix);
-        if (mix > 0) cell(c, rpm.format(now, true, false), "rpm", 2, 35, AMBER, mix, 14*(1-mix));
+        if (mix < 1) cell(c, temp.format(now, false), "°C", 2, 36, WHITE, 1-mix, -14*mix);
+        if (mix > 0) cell(c, rpm.format(now, true), "rpm", 2, 35, AMBER, mix, 14*(1-mix));
 
-        float fraction = charging ? soc.at(now)/100f : Math.abs(kw) < .05f ? 0 : -kw/(kw < 0 ? 200 : 80);
+        float fraction = PowerDisplay.fraction(kw, charging, soc.at(now));
         c.translate(0, HEIGHT - 100); // 功率条基准坐标为 100px 高，保持底边距 13px。
-        boolean bar = Float.isFinite(fraction) && fx.bar(c, now, Math.max(-1, Math.min(1, fraction)), charging, full, tone);
+        boolean bar = Float.isFinite(fraction) && fx.bar(c, now, fraction, charging, full, PowerDisplay.color(kw, charging));
         c.restoreToCount(saved);
         boolean active = power.moving(now) || energy.moving(now) || (motor ? rpm : temp).moving(now)
                 || (charging && soc.moving(now)) || t < 1 || alert < 1 || (motor && now-switchAt < 1100);

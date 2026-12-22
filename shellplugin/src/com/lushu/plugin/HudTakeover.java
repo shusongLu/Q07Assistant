@@ -8,10 +8,8 @@ import android.graphics.Color;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
 import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
-import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -79,9 +77,9 @@ final class HudTakeover {
         if (p != null) p.requestCameraSide(side);
     }
 
-    static void updatePower(float watts, String dir) {
+    static void updatePower(float kw, boolean plugged, boolean engine, int soc) {
         HudTakeover p = current;
-        if (p != null) p.setPower(watts, dir);
+        if (p != null) p.setPower(kw, plugged, engine, soc);
     }
 
     private static int clamp(int v, int max) {
@@ -143,13 +141,10 @@ final class HudTakeover {
     private volatile Socket socket;
 
     private final Object powerLock = new Object();
-    private float powerW = Float.NaN;
-    private String powerDir = "—";
+    private float powerKw = Float.NaN;
+    private int powerSoc = -1;
+    private boolean powerPlugged, powerEngine;
     private long powerVer;
-    private float shownPowerW = Float.NaN;
-    private float animFromW, animToW;
-    private long animStartNs, animDurNs = 180_000_000L, nextAnimFrameNs;
-    private boolean animating;
 
     private volatile byte[] nativePayload;
     private volatile int nativeW, nativeH;
@@ -158,7 +153,6 @@ final class HudTakeover {
     private long lastNativeSeq = -1;
     private long lastPowerVer = -1;
     private int lastLayoutSide = -2;
-    private boolean panelBuilt;
     private float appliedGain = -1f;
 
     private Bitmap panelBmp;
@@ -264,12 +258,14 @@ final class HudTakeover {
         wakeUp();
     }
 
-    private void setPower(float watts, String dir) {
-        String d = dir == null ? "—" : dir;
+    private void setPower(float kw, boolean plugged, boolean engine, int soc) {
         synchronized (powerLock) {
-            if (powerW == watts && d.equals(powerDir)) return;
-            powerW = watts;
-            powerDir = d;
+            if (Float.compare(powerKw, kw) == 0 && powerPlugged == plugged
+                    && powerEngine == engine && powerSoc == soc) return;
+            powerKw = kw;
+            powerPlugged = plugged;
+            powerEngine = engine;
+            powerSoc = soc;
             powerVer++;
         }
         wakeUp();
@@ -426,9 +422,10 @@ final class HudTakeover {
             HudTestPush.sendSmall(out, init);
 
             createBuffers();
-            renderPanelBitmap();
-            renderBadgeBitmap();
-            panelBuilt = false;
+            HudPowerMeter meter = new HudPowerMeter();
+            boolean animating = false;
+            long nextAnimFrameNs = 0;
+            lastLayoutSide = -2;
             long nextAllowedNs = 0;
             long sent = 0, totalBytes = 0, winSent = 0, winBytes = 0, winNative = 0, winCam = 0;
             long sentNative = 0, sentCam = 0;
@@ -441,12 +438,15 @@ final class HudTakeover {
                 int side = cameraSide;
                 int px = powerX, py = powerY, bx = badgeX, by = badgeY;
                 long pver;
-                float pwatts;
-                String pdir;
+                float kw;
+                int soc;
+                boolean plugged, engine;
                 synchronized (powerLock) {
                     pver = powerVer;
-                    pwatts = powerW;
-                    pdir = powerDir;
+                    kw = powerKw;
+                    soc = powerSoc;
+                    plugged = powerPlugged;
+                    engine = powerEngine;
                 }
 
                 // 切换仪表/摄像头布局，或拖动改变自定义位置：整帧清空后重铺并重拷原车左图
@@ -457,14 +457,10 @@ final class HudTakeover {
                     lastLayoutSide = side;
                     drawnPowerX = px; drawnPowerY = py;
                     drawnBadgeX = bx; drawnBadgeY = by;
-                    if (side == 0) renderPanelBitmapFrom(shownPowerW, pdir);
-                    else renderBadgeBitmapFrom(shownPowerW, pdir);
                     clearFrame(frame);
                     long ns = nativeSeq;
                     if (copyLatestNative(frame, outRowBytes)) lastNativeSeq = ns;
                     if (side != 0 && camDstSide == side) writeBitmap(frame, outRowBytes, camDst, CAM_X, 0);
-                    writeOverlay(frame, outRowBytes, side, px, py, bx, by);
-                    panelBuilt = true;
                     dirty = true;
                 }
 
@@ -480,46 +476,15 @@ final class HudTakeover {
                 }
 
                 long animNow = System.nanoTime();
-                if (pver != lastPowerVer) {
-                    lastPowerVer = pver;
-                    if (!Float.isFinite(pwatts)) {
-                        shownPowerW = Float.NaN;
-                        animating = false;
-                    } else {
-                        animFromW = Float.isFinite(shownPowerW) ? shownPowerW : 0f;
-                        animToW = pwatts;
-                        animStartNs = animNow;
-                        animDurNs = 180_000_000L;
-                        animating = true;
-                        nextAnimFrameNs = 0;
+                if (layoutChanged || pver != lastPowerVer || (animating && animNow >= nextAnimFrameNs)) {
+                    long ms = animNow / 1_000_000L;
+                    if (layoutChanged || pver != lastPowerVer) {
+                        lastPowerVer = pver;
+                        meter.update(ms, kw, plugged, engine, soc);
                     }
-                    if (side == 0) renderPanelBitmapFrom(shownPowerW, pdir);
-                    else renderBadgeBitmapFrom(shownPowerW, pdir);
+                    animating = meter.draw(side == 0 ? panelCanvas : badgeCanvas, ms, side != 0);
+                    nextAnimFrameNs = animNow + (plugged ? 80_000_000L : 50_000_000L);
                     writeOverlay(frame, outRowBytes, side, px, py, bx, by);
-                    panelBuilt = true;
-                    dirty = true;
-                }
-                if (animating && animNow >= nextAnimFrameNs) {
-                    float f = Math.max(0f, Math.min(1f,
-                            (animNow - animStartNs) / (float) animDurNs));
-                    // 与数据页相近的缓入缓出，让数字和功率条平滑跟随 5Hz 的 BCU 更新
-                    float eased = f < 0.5f ? 2f * f * f
-                            : 1f - 2f * (1f - f) * (1f - f);
-                    shownPowerW = animFromW + (animToW - animFromW) * eased;
-                    if (f >= 1f) {
-                        shownPowerW = animToW;
-                        animating = false;
-                    }
-                    if (side == 0) renderPanelBitmapFrom(shownPowerW, pdir);
-                    else renderBadgeBitmapFrom(shownPowerW, pdir);
-                    writeOverlay(frame, outRowBytes, side, px, py, bx, by);
-                    panelBuilt = true;
-                    dirty = true;
-                    nextAnimFrameNs = animNow + 30_000_000L;
-                }
-                if (!panelBuilt) {
-                    writeOverlay(frame, outRowBytes, side, px, py, bx, by);
-                    panelBuilt = true;
                     dirty = true;
                 }
 
@@ -718,141 +683,5 @@ final class HudTakeover {
         return true;
     }
 
-    // ---------------------------------------------------------------- 仪表绘制
 
-    private static String powerLabel(String dir) {
-        if ("放电".equals(dir)) return "输出功率";
-        if ("回收".equals(dir) || "能量回收".equals(dir)) return "回收功率";
-        if ("充电".equals(dir)) return "充入功率";
-        return "电池功率";
-    }
-
-    private static int powerColor(String dir) {
-        if ("放电".equals(dir)) return 0xFFFF8A2A;
-        if ("回收".equals(dir) || "能量回收".equals(dir)) return 0xFF4FE3FF;
-        if ("充电".equals(dir)) return 0xFF55FFA3;
-        return 0xFFF2F2F2;
-    }
-
-    private static String formatPower(float watts) {
-        if (!Float.isFinite(watts)) return "—";
-        double abs = Math.abs(watts);
-        if (abs < 50) return "0.0 kW";
-        String sign = watts > 0 ? "+" : "-";
-        if (abs < 1000) return String.format(Locale.US, "%s%.0f W", sign, abs);
-        double kw = abs / 1000.0;
-        if (kw >= 100) return String.format(Locale.US, "%s%.0f kW", sign, kw);
-        return String.format(Locale.US, "%s%.1f kW", sign, kw);
-    }
-
-    private void renderPanelBitmap() {
-        renderPanelBitmapFrom(shownPowerW, powerDir);
-    }
-
-    private synchronized void renderPanelBitmapFrom(float watts, String dir) {
-        if (panelCanvas == null) return;
-        panelCanvas.drawColor(Color.BLACK);
-        int color = powerColor(dir);
-        int sign = powerDirection(dir);
-
-        // 功率数字在左上角
-        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
-        p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-        p.setTextAlign(Paint.Align.LEFT);
-        String value = formatPower(watts);
-        float size = 26f;
-        p.setTextSize(size);
-        while (p.measureText(value) > POWER_W - 20f && size > 14f) {
-            size -= 2f;
-            p.setTextSize(size);
-        }
-        p.setColor(0xFFFFFFFF);
-        Paint.FontMetrics fm = p.getFontMetrics();
-        float baseline = 4f - fm.ascent;
-        panelCanvas.drawText(value, 10f, baseline, p);
-
-        // 细长直线分段功率条：左段=输入，右段=输出；中间为零点
-        float left = 10f, right = POWER_W - 10f, top = 31f, bottom = 45f;
-        float mid = (left + right) / 2f;
-        RectF barRect = new RectF(left, top, right, bottom);
-        Path outer = new Path();
-        outer.addRoundRect(barRect, 3f, 3f, Path.Direction.CW);
-        Paint bar = new Paint(Paint.ANTI_ALIAS_FLAG);
-        bar.setStyle(Paint.Style.FILL);
-        bar.setColor(0xFF15181D);
-        panelCanvas.drawPath(outer, bar);
-
-        boolean hasData = Float.isFinite(watts) && sign != 0 && Math.abs(watts) >= 30f;
-        float tip = mid;
-        if (hasData) {
-            float frac = Math.min(1f, Math.abs(watts) / 51000f);
-            tip = sign < 0 ? mid - (mid - left) * frac : mid + (right - mid) * frac;
-            panelCanvas.save();
-            panelCanvas.clipPath(outer);
-            bar.setColor(color);
-            if (sign < 0) panelCanvas.drawRect(tip, top, mid, bottom, bar);
-            else panelCanvas.drawRect(mid, top, tip, bottom, bar);
-
-            // 竖向分段格栅
-            Paint sep = new Paint(Paint.ANTI_ALIAS_FLAG);
-            sep.setStyle(Paint.Style.STROKE);
-            sep.setStrokeWidth(1.6f);
-            sep.setColor(0xDD090B0E);
-            for (float x = left + 8f; x < right; x += 10f) {
-                panelCanvas.drawLine(x, top, x, bottom, sep);
-            }
-            // 当前值前沿高亮
-            Paint edge = new Paint(Paint.ANTI_ALIAS_FLAG);
-            edge.setStyle(Paint.Style.STROKE);
-            edge.setStrokeWidth(1.8f);
-            edge.setColor(0xFFFFFFFF);
-            panelCanvas.drawLine(tip, top, tip, bottom, edge);
-            panelCanvas.restore();
-        }
-
-        // 外框与零点刻线
-        bar.setStyle(Paint.Style.STROKE);
-        bar.setStrokeWidth(1.6f);
-        bar.setColor(hasData ? color : 0xFF6B7280);
-        panelCanvas.drawPath(outer, bar);
-        bar.setStrokeWidth(1.3f);
-        bar.setColor(0xFFF5F5F5);
-        panelCanvas.drawLine(mid, top - 2.5f, mid, bottom + 2.5f, bar);
-    }
-
-    /** 输出功率（放电）为 +1 向右，输入（回收/充入）为 -1 向左，其他 0。 */
-    private static int powerDirection(String dir) {
-        if ("放电".equals(dir)) return 1;
-        if ("充电".equals(dir) || "回收".equals(dir) || "能量回收".equals(dir)) return -1;
-        return 0;
-    }
-
-    private synchronized void renderBadgeBitmap() {
-        renderBadgeBitmapFrom(shownPowerW, powerDir);
-    }
-
-    private synchronized void renderBadgeBitmapFrom(float watts, String dir) {
-        if (badgeCanvas == null) return;
-        badgeCanvas.drawColor(Color.BLACK);
-        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
-        p.setStyle(Paint.Style.STROKE);
-        p.setStrokeWidth(2f);
-        p.setColor(powerColor(dir));
-        badgeCanvas.drawRoundRect(new RectF(2f, 2f, BADGE_W - 2f, BADGE_H - 2f), 8f, 8f, p);
-        p.setStyle(Paint.Style.FILL);
-        p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-        p.setTextAlign(Paint.Align.CENTER);
-        String label = "输出".equals(powerLabel(dir)) || "输出功率".equals(powerLabel(dir)) ? "输出"
-                : "回收功率".equals(powerLabel(dir)) ? "回收"
-                : "充入功率".equals(powerLabel(dir)) ? "充入" : "功率";
-        String text = label + " " + formatPower(watts);
-        float size = 23f;
-        p.setTextSize(size);
-        while (p.measureText(text) > BADGE_W - 20 && size > 13f) {
-            size -= 1f;
-            p.setTextSize(size);
-        }
-        p.setColor(powerColor(dir));
-        badgeCanvas.drawText(text, BADGE_W / 2f, BADGE_H / 2f + size * 0.36f, p);
-    }
 }
