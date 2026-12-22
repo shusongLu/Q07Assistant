@@ -5,6 +5,7 @@ import android.util.SparseArray;
 
 /** 只缓存固定状态色。所有位置使用 430 × 100 的设计坐标。 */
 final class StripEffects {
+    boolean light;
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final SparseArray<RadialGradient> halos = new SparseArray<>();
     private final LinearGradient streak = new LinearGradient(0, 0, 1, 0,
@@ -26,7 +27,7 @@ final class StripEffects {
         c.translate(x, y);
         c.scale(radius, radius);
         p.setShader(shader);
-        p.setAlpha(Math.round(204 * strength));
+        p.setAlpha(Math.round((light ? 104 : 204) * strength));
         c.drawRect(-1, -1, 1, 1, p);
         p.setShader(null);
         c.restore();
@@ -52,8 +53,9 @@ final class StripEffects {
             direction = sign;
             phase = trail = 0;
         }
-        p.setColor(0x52000000); c.drawRoundRect(23,83.5f,407,91,4,4,p);
-        p.setColor(0x35ffffff);
+        p.setColor(light ? 0x16405e82 : 0x52000000);
+        c.drawRoundRect(23,83.5f,407,91,4,4,p);
+        p.setColor(light ? 0x31405e82 : 0x35ffffff);
         c.drawRoundRect(24, 84.5f, 406, 89.5f, 2.5f, 2.5f, p);
         if (!charging && previous * length >= 0 && Math.abs(previous) > Math.abs(length)
                 && (now - trailAt >= 300 || Math.abs(previous) > Math.abs(trail))) {
@@ -101,14 +103,14 @@ final class StripEffects {
                 p.setShader(null);
                 c.restore();
             }
-            p.setColor(0xffe7ffff);
+            p.setColor(light ? 0xff183450 : 0xffe7ffff);
             if (charging) c.drawCircle(end, 87, 3.5f, p);
             else c.drawRect(end - 1, 84, end + 1, 90, p);
         }
         float flash = Math.max(0, 1 - (now - crossing) / 240f);
         if (!charging) {
             halo(c, 215, 87, 22, Color.WHITE, .23f + flash * .55f);
-            p.setColor(Color.WHITE);
+            p.setColor(light ? 0xff183450 : Color.WHITE);
             c.drawCircle(215, 87, 3.9f + flash, p);
         }
         return moving || ghost || flash > 0;

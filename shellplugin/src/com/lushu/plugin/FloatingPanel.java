@@ -27,6 +27,12 @@ public class FloatingPanel {
     private boolean added;
     private boolean editMode;
     private float alpha;
+    private boolean dark;
+
+    void setDark(boolean dark) {
+        this.dark = dark;
+        refreshStyle();
+    }
 
     private EnergyStrip auxRoot;
     private WindowManager auxWm;
@@ -58,9 +64,9 @@ public class FloatingPanel {
 
     public void refreshStyle() {
         float scale = Math.min(140, Math.max(70, sp.getInt("panelScale", 100))) / 100f;
-        if (root != null) root.style(scale, alpha);
-        if (auxRoot != null) auxRoot.style(scale, alpha);
-        if (preview != null) preview.style(scale, alpha);
+        if (root != null) root.style(scale, alpha, dark);
+        if (auxRoot != null) auxRoot.style(scale, alpha, dark);
+        if (preview != null) preview.style(scale, alpha, dark);
     }
 
     public void setEditMode(boolean on) {

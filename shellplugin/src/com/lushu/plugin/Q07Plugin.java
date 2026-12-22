@@ -478,6 +478,7 @@ public class Q07Plugin implements Plugin {
 
         camera = new CameraOverlay(ctx, sp);
         panel = new FloatingPanel(ctx, sp);
+        panel.setDark(darkNow);
         panel.setEditMode(sp.getBoolean("edit", false));
         preconnect = sp.getString("preconnect", "both");
         delayMs = sp.getInt("delay", 0);
@@ -831,7 +832,17 @@ public class Q07Plugin implements Plugin {
             screenReceiver = new BroadcastReceiver() {
                 @Override public void onReceive(Context c, Intent i) {
                     String a = i == null ? null : i.getAction();
-                    if (Intent.ACTION_SCREEN_OFF.equals(a)) {
+                    if (Intent.ACTION_CONFIGURATION_CHANGED.equals(a)) {
+                        if (THEME_SYSTEM.equals(themeMode)) {
+                            boolean previous = darkNow;
+                            resolveTheme();
+                            if (previous != darkNow) {
+                                applyPalette();
+                                panel.setDark(darkNow);
+                                rebuildUi();
+                            }
+                        }
+                    } else if (Intent.ACTION_SCREEN_OFF.equals(a)) {
                         screenOn = false;
                         Log.i(TAG, "screen off: release cameras");
                         camera.hide();
@@ -851,6 +862,7 @@ public class Q07Plugin implements Plugin {
             IntentFilter sf = new IntentFilter();
             sf.addAction(Intent.ACTION_SCREEN_OFF);
             sf.addAction(Intent.ACTION_SCREEN_ON);
+            sf.addAction(Intent.ACTION_CONFIGURATION_CHANGED);
             sf.addAction(Intent.ACTION_USER_PRESENT);
             ctx.registerReceiver(screenReceiver, sf);
         } catch (Throwable ignored) {
@@ -5839,6 +5851,7 @@ public class Q07Plugin implements Plugin {
             themeMode = key;
             resolveTheme();
             applyPalette();
+            panel.setDark(darkNow);
             rebuildUi();
         }));
 

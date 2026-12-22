@@ -16,10 +16,9 @@ final class EnergyStrip extends View {
     private final Typeface face = Typeface.create("sans-serif-medium", Typeface.NORMAL);
     private final Typeface bold = Typeface.create(face, 600, false);
     private final Typeface regular = Typeface.DEFAULT;
-    private final LinearGradient divider = new LinearGradient(0, 21, 0, 55,
-            new int[]{0xffffff, 0x56ffffff, 0xffffff}, null, Shader.TileMode.CLAMP);
-    private final LinearGradient edge = new LinearGradient(0, 0, 0, HEIGHT,
-            new int[]{0x89ffffff, 0x15ffffff, 0x66000000}, null, Shader.TileMode.CLAMP);
+    private LinearGradient divider, edge;
+    private boolean dark;
+    private int foreground, secondary, amber;
     private LinearGradient surface;
     private float scale = 1;
     private boolean charging, motor, full;
@@ -76,13 +75,25 @@ final class EnergyStrip extends View {
             }
         });
         setElevation(8);
-        style(1, FloatingPanel.DEFAULT_ALPHA / 100f);
+        style(1, FloatingPanel.DEFAULT_ALPHA / 100f, true);
     }
 
-    void style(float size, float opacity) {
+    void style(float size, float opacity, boolean dark) {
+        this.dark = dark;
+        fx.light = !dark;
+        foreground = dark ? WHITE : 0xff182230;
+        secondary = dark ? 0xffb0c0d5 : 0xff526173;
+        amber = dark ? AMBER : 0xffa74900;
+        divider = new LinearGradient(0, 21, 0, 55, dark
+                ? new int[]{0xffffff, 0x56ffffff, 0xffffff}
+                : new int[]{0x00364a64, 0x66364a64, 0x00364a64}, null, Shader.TileMode.CLAMP);
+        edge = new LinearGradient(0, 0, 0, HEIGHT, dark
+                ? new int[]{0x89ffffff, 0x15ffffff, 0x66000000}
+                : new int[]{0x65a6bbd4, 0x5095aac1, 0x88849ab3}, null, Shader.TileMode.CLAMP);
         scale = size;
         int alpha = Math.round(255 * opacity) << 24;
-        surface = new LinearGradient(0, 0, 38, HEIGHT, alpha | 0x293a4d, alpha | 0x111b28, Shader.TileMode.CLAMP);
+        surface = new LinearGradient(0, 0, 38, HEIGHT, alpha | (dark ? 0x293a4d : 0xffffff),
+                alpha | (dark ? 0x111b28 : 0xeaf1fa), Shader.TileMode.CLAMP);
         requestLayout();
         invalidate();
     }
@@ -137,7 +148,7 @@ final class EnergyStrip extends View {
 
         float kw = power.at(now);
         int tone = PowerDisplay.color(power.target, charging);
-        int battery = warning == 2 ? 0xffff796f : warning == 1 ? AMBER : WHITE;
+        int battery = warning == 2 ? (dark ? 0xffff796f : 0xffbc2633) : warning == 1 ? amber : foreground;
         if (tone != MUTED) {
             float powerLevel=Math.min(1,Math.abs(kw)/100f);
             float light=charging?.08f*(float)Math.sin(now*.002):0;
@@ -151,19 +162,27 @@ final class EnergyStrip extends View {
         }
         float t = Math.min(1, (now - switchAt) / 300f);
         if (motor) fx.halo(c, CELL*2.5f, 0, 84, AMBER, .13f + .25f * Math.max(0, 1-(now-switchAt)/1100f));
-        cell(c, powerText, "kW", 0, 40, tone, 1, 0);
+        cell(c, powerText, "kW", 0, 40, contrast(tone), 1, 0);
         cell(c, energy.format(now, false), "kWh", 1, 36, battery, 1, 0);
         float mix = motor ? t : 1-t;
-        if (mix < 1) cell(c, temp.format(now, false), "°C", 2, 36, WHITE, 1-mix, -14*mix);
-        if (mix > 0) cell(c, rpm.format(now, true), "rpm", 2, 35, AMBER, mix, 14*(1-mix));
+        if (mix < 1) cell(c, temp.format(now, false), "°C", 2, 36, foreground, 1-mix, -14*mix);
+        if (mix > 0) cell(c, rpm.format(now, true), "rpm", 2, 35, amber, mix, 14*(1-mix));
 
         float fraction = PowerDisplay.fraction(kw, charging, soc.at(now));
         c.translate(0, HEIGHT - 100); // 功率条基准坐标为 100px 高，保持底边距 13px。
-        boolean bar = Float.isFinite(fraction) && fx.bar(c, now, fraction, charging, full, PowerDisplay.color(kw, charging));
+        boolean bar = Float.isFinite(fraction) && fx.bar(c, now, fraction, charging, full, contrast(PowerDisplay.color(kw, charging)));
         c.restoreToCount(saved);
         boolean active = power.moving(now) || energy.moving(now) || (motor ? rpm : temp).moving(now)
                 || (charging && soc.moving(now)) || t < 1 || alert < 1 || (motor && now-switchAt < 1100);
         if ((active || bar) && isShown()) postInvalidateDelayed(active ? 33 : charging ? 80 : 50);
+    }
+
+    private int contrast(int tone) {
+        if (dark) return tone;
+        if (tone == PowerDisplay.BLUE) return 0xff1157b6;
+        if (tone == PowerDisplay.GREEN) return 0xff006b46;
+        if (tone == PowerDisplay.CYAN) return 0xff006875;
+        return secondary;
     }
 
     private void cell(Canvas c, String value, String unit, int column, float size,
@@ -180,13 +199,13 @@ final class EnergyStrip extends View {
         c.save();
         c.translate((column + .5f) * CELL, HEIGHT/2f - 7 + offset);
         c.scale(fit, fit);
-        p.setColor(missing ? MUTED : color);
+        p.setColor(missing ? (dark ? MUTED : secondary) : color);
         p.setAlpha(Math.round(255 * opacity));
         c.drawText(value, -width / 2, 13, p);
         if (!missing) {
             p.setTypeface(regular);
             p.setTextSize(16);
-            p.setColor(0xffb0c0d5);
+            p.setColor(secondary);
             p.setAlpha(Math.round(255 * opacity));
             c.drawText(unit, number + 4 - width / 2, 12, p);
         }
