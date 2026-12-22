@@ -17,18 +17,20 @@ Q07 车机（长安启源 Q07 / SiEngine SE1000 / Android 11）上的车机助�
 
 到本仓库的 **Releases** 页面下载最新版本：
 
-- `Q07Installer-v1.4.apk`：手机端一键安装器（内置平台签名 carapp，不需要额外 helper）
+- `Q07Installer-v1.5.apk`：手机端一键安装器（内置平台签名 carapp，不需要额外 helper）
   1. 手机开热点，车机连接该热点；
   2. 确认车机已开启网络 ADB（端口 5555）；
   3. 打开安装器，点“一键搜索并安装 carapp”，首次按提示在车机上允许 ADB 调试；
-  4. 安装完成后日志会显示车机已装版本，正常应为 `versionName=3.15`。
-- `Q07Assistant-v3.15.apk`：车机端 APK（v3.15，versionCode 44，内置音效编码 native 库），也可以用电脑执行：
+  4. 安装完成后日志会显示车机已装版本，正常应为 `versionName=3.16`。
+- `Q07Assistant-v3.16.apk`：车机端 APK（v3.16，versionCode 45，内置音效编码 native 库），也可以用电脑执行：
   ```bash
   adb connect <车机IP>:5555
-  adb install -r Q07Assistant-v3.15.apk
+  adb install -r Q07Assistant-v3.16.apk
   adb shell pm grant com.changan.acscenter android.permission.WRITE_SECURE_SETTINGS
   adb shell appops set com.changan.acscenter SYSTEM_ALERT_WINDOW allow
   ```
+
+> v3.16 起 carapp 改用平台签名以直接调用 netd，不再需要 `nethelper.apk`。从旧个人签名版本（如 v3.15）升级时，直接覆盖会因签名不一致失败：请先卸载旧版 carapp（会清除车机端设置），或使用新版安装器自动处理；新版安装器也会清理旧的 `de.dsa.ford.otaflash`。
 
 首次使用按 App 内“设置/权限”页提示开启悬浮窗、通知监听、无障碍等权限。
 
