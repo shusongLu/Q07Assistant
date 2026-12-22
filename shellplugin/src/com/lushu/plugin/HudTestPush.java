@@ -44,7 +44,7 @@ final class HudTestPush {
     private static final int WS_PORT = 10002;
     private static final int CAP_W = 640, CAP_H = 360;
     private static final int CAM_CAPTURE_FPS = 60;
-    private static final SecureRandom RND = new SecureRandom();
+    static final SecureRandom RND = new SecureRandom();
 
     static void setBrightness(float b) {
         HudTestPush p;
@@ -559,6 +559,7 @@ final class HudTestPush {
     }
 
     private boolean poolWarned;
+    private long lastCapturedRendered = -1;
 
     private void captureTick() {
         if (!running) return;
@@ -569,8 +570,10 @@ final class HudTestPush {
                 TextureView tv = texture;
                 // 未预连的一路（左补盲）刚建窗口时 TextureView 还是空黑层，必须等真正的首帧渲染后再抓，
                 // 否则会先编码发送一帧黑图，导致 HUD 压制 SR 后先黑一下才出画面。
-                boolean frameReady = camera == null || camera.hasRenderedFrame(sideId());
-                if (frameReady && tv != null && tv.isAvailable()) {
+                long rendered = camera == null ? -1 : camera.renderedFrames(sideId());
+                boolean frameReady = camera == null || rendered > 0;
+                boolean newRendered = camera == null || rendered != lastCapturedRendered;
+                if (frameReady && newRendered && tv != null && tv.isAvailable()) {
                     Bitmap bmp = CAPTURE_POOL.poll();
                     if (bmp != null) {
                         long g0 = System.nanoTime();
@@ -583,12 +586,15 @@ final class HudTestPush {
                         }
                         long g1 = System.nanoTime();
                         if (out != null) {
+                            lastCapturedRendered = rendered;
                             long dt = g1 - g0;
                             capMsSumNs += dt;
                             if (dt > capMsMaxNs) capMsMaxNs = dt;
                             capTsNs = g1;
                             if (!running || !encQueue.offer(out)) releaseCaptureBitmap(out);
-                            else capFrames++;
+                            else {
+                                capFrames++;
+                            }
                             if (lane != null && !laneAttachRequested) {
                                 laneAttachRequested = true;
                                 new Thread(() -> {
@@ -805,6 +811,8 @@ final class HudTestPush {
         int[] strip = null, prevStrip = null;
         long lastLaneSeq = -1;
         boolean cameraReady = false;
+        boolean dirty = false;
+        long nextAllowedNs = 0;
         long sent = 0, totalBytes = 0;
         long winStart = System.nanoTime(), winSent = 0, winBytes = 0, winNew = 0, winSr = 0;
         long lastLog = System.currentTimeMillis();
@@ -887,6 +895,7 @@ final class HudTestPush {
                                 System.arraycopy(camBytes, y * camRowBytes, frame, dest, camW * 2);
                             }
                             cameraReady = true;
+                            dirty = true;
                             camFrameCapNs = capTsNs;
                         }
                     } catch (Throwable t) {
@@ -896,9 +905,17 @@ final class HudTestPush {
                     }
                 }
                 long lseq = lane.getSeq();
-                if (cameraReady && lseq > 0 && lseq != lastLaneSeq) {
-                    if (maskOnly || lane.fillFrameLeft(frame, 6, outRowBytes, outH)) {
-                        lastLaneSeq = lseq;
+                boolean laneUpdated = lseq > 0 && lseq != lastLaneSeq;
+                if (laneUpdated) dirty = true;
+                // 摄像头和 SR 任一方出新帧都合成发送，不再等 SR 20fps 才带出一帧；
+                // 按目标 FPS 节流，全量重绘时也只更新变化区域（SR 新帧才拷贝左侧）。
+                long nowNs = System.nanoTime();
+                if (cameraReady && lseq > 0 && dirty && nowNs >= nextAllowedNs) {
+                    if (!laneUpdated || maskOnly
+                            || lane.fillFrameLeft(frame, 6, outRowBytes, outH)) {
+                        if (laneUpdated) lastLaneSeq = lseq;
+                        dirty = false;
+                        nextAllowedNs = nowNs + 1_000_000_000L / Math.max(1, targetFps);
                         long sendStart = System.nanoTime();
                         int wrote = sendRgb565(out, tx, frame);
                         publishPreview(frame, outW, outH);
@@ -1062,7 +1079,7 @@ final class HudTestPush {
 
     // ---------------------------------------------------------------- WebSocket
 
-    private static boolean wsHandshake(OutputStream out, InputStream in) throws Exception {
+    static boolean wsHandshake(OutputStream out, InputStream in) throws Exception {
         byte[] keyBytes = new byte[16];
         RND.nextBytes(keyBytes);
         String key = Base64.encodeToString(keyBytes, Base64.NO_WRAP);
@@ -1090,7 +1107,7 @@ final class HudTestPush {
         return hsStr.startsWith("HTTP/1.1 101") || hsStr.contains(" 101 ");
     }
 
-    private static int sendRgb565(OutputStream out, byte[] tx, byte[] payload) throws Exception {
+    static int sendRgb565(OutputStream out, byte[] tx, byte[] payload) throws Exception {
         int payloadLen = payload.length;
         int pos = 0;
         tx[pos++] = (byte) 0x82;
@@ -1114,7 +1131,22 @@ final class HudTestPush {
         tx[pos++] = m2;
         tx[pos++] = m3;
         int n = payload.length;
-        for (int i = 0; i < n; i++) {
+        int mask32 = (m0 & 0xFF) | ((m1 & 0xFF) << 8)
+                | ((m2 & 0xFF) << 16) | ((m3 & 0xFF) << 24);
+        int i = 0;
+        for (; i + 4 <= n; i += 4) {
+            int v = (payload[i] & 0xFF)
+                    | ((payload[i + 1] & 0xFF) << 8)
+                    | ((payload[i + 2] & 0xFF) << 16)
+                    | ((payload[i + 3] & 0xFF) << 24);
+            v ^= mask32;
+            int p = pos + i;
+            tx[p] = (byte) v;
+            tx[p + 1] = (byte) (v >>> 8);
+            tx[p + 2] = (byte) (v >>> 16);
+            tx[p + 3] = (byte) (v >>> 24);
+        }
+        for (; i < n; i++) {
             tx[pos + i] = (byte) (payload[i] ^ mask[i & 3]);
         }
         int total = pos + n;
@@ -1122,7 +1154,7 @@ final class HudTestPush {
         return total;
     }
 
-    private static void sendSmall(OutputStream out, byte[] payload) throws Exception {
+    static void sendSmall(OutputStream out, byte[] payload) throws Exception {
         ByteArrayOutputStream b = new ByteArrayOutputStream(payload.length + 8);
         b.write(0x82);
         int len = payload.length;

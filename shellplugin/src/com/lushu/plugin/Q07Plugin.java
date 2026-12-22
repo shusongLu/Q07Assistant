@@ -98,6 +98,45 @@ public class Q07Plugin implements Plugin {
     private static final int ID_VCU_STS = 0x00419310;
     private static final int ID_TURN_LI = 0x00415244;
 
+    // 订阅必须用事件 id，不是读取用的 get id（来自 SoaBridge*ClientManager 常量）。
+    private static final int EV_VEH_SPD = 0x00418005;
+    private static final int EV_GEAR_POSN = 0x00418045;
+    private static final int EV_POWER_SHIFT = 0x00408003;
+    private static final int EV_PT_LAMP = 0x00419787;
+    private static final int EV_BCU_OPER = 0x00419301;
+    private static final int EV_PDU_OPER = 0x00419303;
+    private static final int EV_RESI_MILG = 0x00412054;
+    private static final int EV_TOTAL_MILG = 0x00501001;
+    private static final int EV_REEV_OPER = 0x00413071;
+    private static final int EV_ENG_THML = 0x0041317C;
+    private static final int EV_VCU_STS = 0x00419304;
+
+    private static final int[] SOA_POLL_IDS = {
+            ID_VEH_SPD, ID_GEAR_POSN, ID_POWER_SHIFT, ID_PT_LAMP, ID_BCU_OPER,
+            ID_PDU_OPER, ID_RESI_MILG, ID_TOTAL_MILG, ID_REEV_OPER, ID_ENG_THML, ID_VCU_STS
+    };
+    private static final int[] SOA_EVENT_IDS = {
+            EV_VEH_SPD, EV_GEAR_POSN, EV_POWER_SHIFT, EV_PT_LAMP, EV_BCU_OPER,
+            EV_PDU_OPER, EV_RESI_MILG, EV_TOTAL_MILG, EV_REEV_OPER, EV_ENG_THML, EV_VCU_STS
+    };
+
+    private static int soaReadIdForEvent(int eventId) {
+        switch (eventId) {
+            case EV_VEH_SPD: return ID_VEH_SPD;
+            case EV_GEAR_POSN: return ID_GEAR_POSN;
+            case EV_POWER_SHIFT: return ID_POWER_SHIFT;
+            case EV_PT_LAMP: return ID_PT_LAMP;
+            case EV_BCU_OPER: return ID_BCU_OPER;
+            case EV_PDU_OPER: return ID_PDU_OPER;
+            case EV_RESI_MILG: return ID_RESI_MILG;
+            case EV_TOTAL_MILG: return ID_TOTAL_MILG;
+            case EV_REEV_OPER: return ID_REEV_OPER;
+            case EV_ENG_THML: return ID_ENG_THML;
+            case EV_VCU_STS: return ID_VCU_STS;
+            default: return -1;
+        }
+    }
+
     private static final String[] TABS = {"数据", "接口", "悬浮窗", "摄像头", "副驾屏", "HUD", "自定义音效", "设置"};
     private static final String THEME_SYSTEM = "system", THEME_DARK = "dark", THEME_LIGHT = "light";
 
@@ -110,8 +149,21 @@ public class Q07Plugin implements Plugin {
     private float SCALE = 1.7f;
 
     private Object soa;
-    private Method mGet, mVal;
+    private Method mGet, mVal, mPropId, mSoaSetListener, mSoaSubscribe, mSoaUnsubscribe;
+    private Object soaHalListener;
     private boolean soaReady;
+    private volatile boolean soaEventSeen;
+    private long soaLastPollAt;
+    private final Object soaSubLock = new Object();
+    private final boolean[] soaEventSubscribed = new boolean[SOA_EVENT_IDS.length];
+    private final Object soaRenderLock = new Object();
+    private boolean soaRenderPending;
+    private final Runnable soaRender = new Runnable() {
+        @Override public void run() {
+            synchronized (soaRenderLock) { soaRenderPending = false; }
+            if (running) render();
+        }
+    };
 
     private CameraOverlay camera;
     private FloatingPanel panel;
@@ -152,121 +204,23 @@ public class Q07Plugin implements Plugin {
     private static final String CA_ACTION2 = "com.incall.app.start.CaSdkService2";
     private static final String CA_ACTION3 = "com.incall.app.start.CaSdkService3";
     private static final String CA_PKG = "com.incall.apps.sdkservice";
+    private static final String CA_EVENT_IFACE = "com.incall.apps.sdkservice.ICaSdkEventListener";
+    /** 虚拟车车灯服务：转向灯真实状态（int[]{左,右}），事件名就是 key。 */
+    private static final String CA_TURN_EVENT_KEY = "vehicle.light.turnLiInfo";
 
-    /** 行驶服务接口清单（能读的 key）。 */
-    private static final class DK {
-        final String section, key, label, unit;
-        DK(String section, String key, String label, String unit) {
-            this.section = section; this.key = key; this.label = label; this.unit = unit;
+    private final android.os.Binder caTurnEventBinder = new android.os.Binder() {
+        @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                throws android.os.RemoteException {
+            if (code == 1) {
+                data.enforceInterface(CA_EVENT_IFACE);
+                String event = data.readString();
+                String msg = data.readString();
+                onCaTurnEvent(event, msg);
+                return true;
+            }
+            return super.onTransact(code, data, reply, flags);
         }
-    }
-
-    private static final DK[] DRIVE_KEYS = {
-            new DK("电池", "vehicle.drive.totalVoltage", "电池总电压", "V"),
-            new DK("电池", "vehicle.drive.totalCurrent", "总电流(充电侧)", "A"),
-            new DK("电池", "vehicle.drive.realTimeVoltage", "实时充电电压", "V"),
-            new DK("电池", "vehicle.drive.realTimeCurrent", "实时充电电流", "A"),
-            new DK("电池", "vehicle.drive.remainingElectric", "剩余电量", "%"),
-            new DK("电池", "vehicle.drive.batteryLevel", "电池显示电量", "%"),
-            new DK("电池", "vehicle.drive.disChargeAvailablePower", "放电可用电量", "%"),
-            new DK("电池", "vehicle.drive.batDisChargeMaxShortTime", "最大放电功率(短时)", "kW"),
-            new DK("电池", "vehicle.drive.batDisChargeMaxLongTime", "最大放电功率(长时)", "kW"),
-            new DK("电池", "vehicle.drive.maxTemperature", "电池最高温度", "℃"),
-            new DK("电池", "vehicle.drive.minTemperature", "电池最低温度", "℃"),
-            new DK("电池", "vehicle.drive.averageTemperature", "电池平均温度", "℃"),
-            new DK("电池", "vehicle.drive.batChargeStatus", "充电状态", ""),
-            new DK("电池", "vehicle.drive.batDisChargeStatus", "放电状态", ""),
-            new DK("电池", "vehicle.drive.batChargeMode", "充电模式", ""),
-            new DK("电池", "vehicle.drive.dcdcSts", "DCDC状态", ""),
-            new DK("电池", "vehicle.drive.loBattU", "低压电池电压", "V"),
-            new DK("电机", "vehicle.drive.frntMotPower", "前电机功率", "W"),
-            new DK("电机", "vehicle.drive.rearMotPower", "后电机功率", "W"),
-            new DK("电机", "vehicle.drive.frntMotTq", "前电机扭矩", "Nm"),
-            new DK("电机", "vehicle.drive.rearMotTq", "后电机扭矩", "Nm"),
-            new DK("电机", "vehicle.drive.frontMotSpeed", "前电机转速", "rpm"),
-            new DK("电机", "vehicle.drive.rearMotSpeed", "后电机转速", "rpm"),
-            new DK("电机", "vehicle.drive.frontWhlTq", "前轴轮端扭矩", "Nm"),
-            new DK("电机", "vehicle.drive.reWhlTq", "后轴轮端扭矩", "Nm"),
-            new DK("电机", "vehicle.drive.espLatAccel", "ESP横向加速度", ""),
-            new DK("电机", "vehicle.drive.espLongAccel", "ESP纵向加速度", ""),
-            new DK("电机", "vehicle.drive.espYawRate", "ESP偏航率", ""),
-            new DK("电机", "vehicle.drive.espWhlSpd", "ESP轮速", ""),
-            new DK("驱动", "vehicle.drive.speedValue", "车速", "km/h"),
-            new DK("驱动", "vehicle.drive.gearLevel", "档位", ""),
-            new DK("驱动", "vehicle.drive.gearValidStatus", "档位有效", ""),
-            new DK("驱动", "vehicle.drive.powerShiftStatus", "电源档位", ""),
-            new DK("驱动", "vehicle.drive.brakePedalStatus", "制动踏板", ""),
-            new DK("驱动", "vehicle.drive.totalMileage", "总里程", "km"),
-            new DK("驱动", "vehicle.drive.resetMileage", "复位里程", "km"),
-            new DK("驱动", "vehicle.drive.carSpeedLimit", "车辆限速", ""),
-            new DK("驱动", "vehicle.drive.carSpeedLimitStatus", "限速状态", ""),
-            new DK("驱动", "vehicle.drive.centerControlGear", "中控目标档位", ""),
-            new DK("驱动", "vehicle.drive.dcAcStatus", "DCAC状态", ""),
-            new DK("能量", "vehicle.energyRecycle.energyIndicate", "驾驶能量指示", "%"),
-            new DK("能量", "vehicle.energyRecycle.sysEnergyFlow", "系统能量流", ""),
-            new DK("能量", "vehicle.energyRecycle.reevVcuBatEgyFlwDisp", "电池能量流(REEV)", ""),
-            new DK("能量", "vehicle.energyRecycle.tenKmInstantUse", "10km瞬时能耗", "kWh/100km"),
-            new DK("能量", "vehicle.energyRecycle.reevOperInfo", "增程器信息", ""),
-            new DK("发动机", "vehicle.drive.engThmlInfo", "发动机热管理", ""),
     };
-
-    /** 能量电池服务接口清单。 */
-    private static final DK[] ENERGY_KEYS = {
-            new DK("充电", "vehicle.energyRecycle.ibsInfo", "小电池信息", ""),
-            new DK("续航", "vehicle.energyRecycle.restMileInfo", "总续航里程", "km"),
-            new DK("续航", "vehicle.energyRecycle.reevOperPrmInfo", "增程续航信息", ""),
-            new DK("能量流", "vehicle.energyRecycle.energyIndicate", "驾驶能量指示", "%"),
-            new DK("温度", "vehicle.energyRecycle.dcDCTemperature", "DCDC温度", "℃"),
-            new DK("能量流", "vehicle.energyRecycle.VCUVehEgyFlow", "整车能量流", ""),
-            new DK("能量流", "vehicle.energyRecycle.sysEnergyFlow", "系统能量流", ""),
-            new DK("能量流", "vehicle.energyRecycle.reevVcuRngExtnEgyFlwDisp", "增程器能量流", ""),
-            new DK("能量流", "vehicle.energyRecycle.reevVcuBatEgyFlwDisp", "电池能量流", ""),
-            new DK("能量流", "vehicle.energyRecycle.reevVcuFrontMotEgyFlwDisp", "前电机能量流", ""),
-            new DK("能量流", "vehicle.energyRecycle.reevVcuRearMotEgyFlwDisp", "后电机能量流", ""),
-            new DK("能量流", "vehicle.energyRecycle.reevVcuPlugChrgEgyFlwDisp", "外接充放电能量流", ""),
-            new DK("放电", "vehicle.energyRecycle.outPutCurrent", "DCAC输出电流", "A"),
-            new DK("放电", "vehicle.energyRecycle.dcAcOutPutU", "DCAC输出电压", "V"),
-            new DK("能耗", "vehicle.energyRecycle.tenKmInstantUse", "10km瞬时能耗", "kWh/100km"),
-            new DK("能耗", "vehicle.energyRecycle.twFifKmInstantUse", "25km瞬时能耗", "kWh/100km"),
-            new DK("能耗", "vehicle.energyRecycle.fiftyKmInstantUse", "50km瞬时能耗", "kWh/100km"),
-            new DK("能耗", "vehicle.energyRecycle.hundredKmInstantUse", "100km瞬时能耗", "kWh/100km"),
-            new DK("能耗", "vehicle.energyRecycle.tenKmAvgUse", "10km平均电耗", "kWh/100km"),
-            new DK("能耗", "vehicle.energyRecycle.twFifKmAvgUse", "25km平均电耗", "kWh/100km"),
-            new DK("能耗", "vehicle.energyRecycle.fiftyKmAvgUse", "50km平均电耗", "kWh/100km"),
-            new DK("能耗", "vehicle.energyRecycle.hundredKmAvgUse", "100km平均电耗", "kWh/100km"),
-            new DK("能耗", "vehicle.energyRecycle.VcuVehAvrgTotCnseIn10km", "10km综合能耗", "kWh/100km"),
-            new DK("能耗", "vehicle.energyRecycle.VcuVehAvrgTotCnseIn25km", "25km综合能耗", "kWh/100km"),
-            new DK("能耗", "vehicle.energyRecycle.VcuVehAvrgTotCnseIn50km", "50km综合能耗", "kWh/100km"),
-            new DK("续航", "vehicle.energyRecycle.tenKmAvgRemain", "10km平均剩余里程", "km"),
-            new DK("续航", "vehicle.energyRecycle.tfKmAvgRemain", "25km平均剩余里程", "km"),
-            new DK("续航", "vehicle.energyRecycle.fiftyKmAvgRemain", "50km平均剩余里程", "km"),
-            new DK("续航", "vehicle.energyRecycle.chargeAddKm", "充电增加里程", "km"),
-            new DK("续航", "vehicle.energyRecycle.disChargeReduceKm", "放电减少里程", "km"),
-            new DK("能耗", "vehicle.energyRecycle.vehicleEgyCnsInfo", "能耗信息(总)", ""),
-            new DK("状态", "vehicle.energyRecycle.batChargeStatus", "充电状态", ""),
-            new DK("状态", "vehicle.energyRecycle.batDisChargeStatus", "放电状态", ""),
-            new DK("状态", "vehicle.energyRecycle.reevOperInfo", "增程器信息", ""),
-            new DK("状态", "vehicle.energyRecycle.energyRecycleMode", "能量回收模式", ""),
-            new DK("状态", "vehicle.energyRecycle.chargeConnectStatus", "充电锁状态", ""),
-            new DK("状态", "vehicle.energyRecycle.energyCnSelect", "能量工况模式", ""),
-            new DK("状态", "vehicle.energyRecycle.energyUiOption", "能耗选项", ""),
-            new DK("状态", "vehicle.energyRecycle.energyUiStyle", "能量显示方式", ""),
-            new DK("状态", "vehicle.energyRecycle.reChargeInfo", "预约充电", ""),
-            new DK("状态", "vehicle.energyRecycle.batteryHvMode", "高压激活状态", ""),
-            new DK("状态", "vehicle.energyRecycle.alterChargeLimit", "交流充电限流", "A"),
-            new DK("状态", "vehicle.energyRecycle.batteryHeatMode", "电池加热模式", ""),
-            new DK("状态", "vehicle.energyRecycle.acDisChargeCabSts", "放电座舱状态", ""),
-            new DK("状态", "vehicle.energyRecycle.parkChargeMode", "驻车充电模式", ""),
-            new DK("充电", "vehicle.energyRecycle.chargeRemainTime", "剩余充电时间", "min"),
-            new DK("充电", "vehicle.energyRecycle.socChargeTarget", "充电SOC目标", "%"),
-    };
-
-    private static String caParams() {
-        java.util.LinkedHashSet<String> keys = new java.util.LinkedHashSet<>();
-        for (DK dk : DRIVE_KEYS) keys.add(dk.key);
-        for (DK dk : ENERGY_KEYS) keys.add(dk.key);
-        return caParams(keys);
-    }
 
     private static String caParams(java.util.Collection<String> list) {
         StringBuilder sb = new StringBuilder("{\"pkeys\":[");
@@ -384,11 +338,7 @@ public class Q07Plugin implements Plugin {
 
     private final LinkedHashMap<String, TextView> liveVals = new LinkedHashMap<>();
     private final LinkedHashMap<String, List<TextView>> liveAll = new LinkedHashMap<>();
-    private final LinkedHashMap<String, TextView> driveVals = new LinkedHashMap<>();
-    private final LinkedHashMap<String, TextView> energyVals = new LinkedHashMap<>();
     private LinearLayout tabBarRef, contentRef;
-    private ScrollView driveScroll, energyScroll;
-    private LinearLayout drivePage, energyPage;
     /** 二级页打开时的透明按键层：接住系统返回键，避免直接退出壳 Activity。 */
     private View backCatcher;
     private WindowManager backWm;
@@ -400,6 +350,9 @@ public class Q07Plugin implements Plugin {
     private TextView hudPreviewHint;
     private Switch swHudSniff;
     private TextView tvHudSniff;
+    private Switch swHudTakeover;
+    private TextView tvHudTakeover;
+    private volatile boolean syncingTakeoverSwitch;
     private TextView tvHudNav;
     private volatile boolean syncingSniffSwitch;
     private String hudStatusText = "未开始";
@@ -735,6 +688,18 @@ public class Q07Plugin implements Plugin {
                                 keys == null || keys.trim().isEmpty() ? null : keys);
                         return;
                     }
+                    if (action.endsWith(".HUD_TAKEOVER")) {
+                        final boolean on = i.getIntExtra("on", 1) != 0;
+                        ui.post(() -> {
+                            sp.edit().putBoolean("hud_takeover", on).apply();
+                            syncingTakeoverSwitch = true;
+                            if (swHudTakeover != null) swHudTakeover.setChecked(on);
+                            syncingTakeoverSwitch = false;
+                            if (on) startHudTakeover();
+                            else stopHudTakeover();
+                        });
+                        return;
+                    }
                     if (action.endsWith(".API_RELOAD")) {
                         ui.post(() -> {
                             loadApiModel();
@@ -840,6 +805,7 @@ public class Q07Plugin implements Plugin {
             simf.addAction("com.lushu.q07shell.LANE_TEST");
             simf.addAction("com.lushu.q07shell.NAVI_HUD");
             simf.addAction("com.lushu.q07shell.QNX_EVENT");
+            simf.addAction("com.lushu.q07shell.HUD_TAKEOVER");
             simf.addAction("com.lushu.q07shell.API_RELOAD");
             simf.addAction("com.lushu.q07shell.API_OPEN");
             simf.addAction("com.lushu.q07shell.API_SETS");
@@ -902,6 +868,9 @@ public class Q07Plugin implements Plugin {
         worker = new Thread(this::loop, "q07-data");
         worker.start();
         startTurnWorker();
+        if (sp.getBoolean("hud_takeover", false)) {
+            ui.postDelayed(this::autoStartHudTakeoverIfNeeded, 1500L);
+        }
         Log.i(TAG, "plugin created v" + version());
     }
 
@@ -917,6 +886,7 @@ public class Q07Plugin implements Plugin {
         startTurnWorker();
         syncApiPolling();
         syncBackCatcher();
+        syncSoaSubscriptions();
     }
 
     @Override
@@ -927,6 +897,7 @@ public class Q07Plugin implements Plugin {
         closeApiSheet();
         hideBackCatcher();
         syncPanelVisibility();
+        syncSoaSubscriptions();
     }
 
     @Override
@@ -937,6 +908,8 @@ public class Q07Plugin implements Plugin {
         worker = null;
         if (turnWorker != null) turnWorker.interrupt();
         turnWorker = null;
+        caUnregisterTurnEvent();
+        teardownSoaListener();
         soa = null;
         if (simReceiver != null) {
             try { ctx.unregisterReceiver(simReceiver); } catch (Throwable ignored) {}
@@ -973,6 +946,10 @@ public class Q07Plugin implements Plugin {
         hudAutoPlainFallback = false;
         hudAutoOffAt = 0;
         HudCameraPush.stop();
+        if (HudTakeover.isRunning()) {
+            HudTakeover.stop();
+            HudProxyVpnService.stop();
+        }
         HudTestPush.stop();
         HudProxyVpnService.setSniffListener(null);
         suppressNaviHud(false);
@@ -1381,25 +1358,6 @@ public class Q07Plugin implements Plugin {
             pages[i] = page;
         }
 
-        // 二级页：行驶服务（数据页里点按钮进入）
-        driveScroll = new ScrollView(ctx);
-        drivePage = new LinearLayout(ctx);
-        drivePage.setOrientation(LinearLayout.VERTICAL);
-        drivePage.setPadding(dp(18), 0, dp(18), dp(28));
-        driveScroll.addView(drivePage);
-        driveScroll.setVisibility(View.GONE);
-        body.addView(driveScroll, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        energyScroll = new ScrollView(ctx);
-        energyPage = new LinearLayout(ctx);
-        energyPage.setOrientation(LinearLayout.VERTICAL);
-        energyPage.setPadding(dp(18), 0, dp(18), dp(28));
-        energyScroll.addView(energyPage);
-        energyScroll.setVisibility(View.GONE);
-        body.addView(energyScroll, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-
         liveVals.clear();
         liveAll.clear();
         buildDataPage(pages[0]);
@@ -1410,8 +1368,6 @@ public class Q07Plugin implements Plugin {
         buildHudPage(pages[5]);
         buildSoundSettings(pages[6]);
         buildSettingsPage(pages[7]);
-        buildDrivePage(drivePage);
-        buildEnergyPage(energyPage);
         switchTab(Math.max(0, Math.min(curTab, TABS.length - 1)));
     }
 
@@ -1838,26 +1794,6 @@ public class Q07Plugin implements Plugin {
         header.addView(toggle);
         page.addView(details);
 
-        LinearLayout buttons = new LinearLayout(ctx);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        blp.topMargin = dp(12);
-        TextView driveB = serviceBtn("行驶服务", this::openDrivePage);
-        TextView energyB = serviceBtn("能量电池", this::openEnergyPage);
-        for (TextView button : new TextView[]{driveB, energyB}) {
-            button.setBackground(new RippleDrawable(ColorStateList.valueOf(cRipple), round(cCard, 0, 14), null));
-            button.setMinHeight(dp(48));
-            button.setPadding(dp(8), dp(8), dp(8), dp(8));
-        }
-        buttons.addView(driveB, new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        elp.leftMargin = dp(10);
-        buttons.addView(energyB, elp);
-        page.addView(buttons, blp);
-
         pair(page, dataGroup("动力电池", "电池电压", "电池电流", "母线电压", "剩余可用能量"),
                 dataGroup("充电与放电", "充电状态", "充电功率", "充电电流", "预计放电时间"));
         pair(page, dataGroup("车辆状态", "电源", "转向灯"),
@@ -1888,10 +1824,6 @@ public class Q07Plugin implements Plugin {
                         if (event.getAction() == KeyEvent.ACTION_UP) {
                             if (apiSheet != null) {
                                 closeApiSheet();
-                            } else if (driveScroll != null && driveScroll.getVisibility() == View.VISIBLE) {
-                                closeDrivePage();
-                            } else if (energyScroll != null && energyScroll.getVisibility() == View.VISIBLE) {
-                                closeEnergyPage();
                             } else if (curTab == TAB_API && apiLevel > 0) {
                                 apiBack();
                             }
@@ -1927,136 +1859,17 @@ public class Q07Plugin implements Plugin {
 
     /**
      * 按当前页面决定要不要接住系统返回键：
-     * 行驶/能量全屏页、接口页的服务列表/详细数据页都需要；接口页第一层（模块列表）交给系统退出。
+     * 接口页的服务列表/详细数据页需要；接口页第一层（模块列表）交给系统退出。
      */
     private void syncBackCatcher() {
-        boolean drive = driveScroll != null && driveScroll.getVisibility() == View.VISIBLE;
-        boolean energy = energyScroll != null && energyScroll.getVisibility() == View.VISIBLE;
         boolean api = curTab == TAB_API && apiLevel > 0 && uiVisible;
-        if (drive || energy || api || apiSheet != null) {
+        if (api || apiSheet != null) {
             showBackCatcher();
             if (backCatcher != null) {
                 try { backCatcher.requestFocus(); } catch (Throwable ignored) {}
             }
         } else {
             hideBackCatcher();
-        }
-    }
-
-    private void openDrivePage() {
-        if (driveScroll == null) return;
-        if (energyScroll != null) energyScroll.setVisibility(View.GONE);
-        if (contentRef != null) contentRef.setVisibility(View.GONE);
-        if (tabBarRef != null) tabBarRef.setVisibility(View.GONE);
-        driveScroll.setVisibility(View.VISIBLE);
-        caLastRead = 0;
-        renderDrive();
-        syncBackCatcher();
-    }
-
-    private void closeDrivePage() {
-        if (driveScroll != null) driveScroll.setVisibility(View.GONE);
-        if (contentRef != null) contentRef.setVisibility(View.VISIBLE);
-        if (tabBarRef != null) tabBarRef.setVisibility(View.VISIBLE);
-        syncBackCatcher();
-    }
-
-    private void openEnergyPage() {
-        if (energyScroll == null) return;
-        if (driveScroll != null) driveScroll.setVisibility(View.GONE);
-        if (contentRef != null) contentRef.setVisibility(View.GONE);
-        if (tabBarRef != null) tabBarRef.setVisibility(View.GONE);
-        energyScroll.setVisibility(View.VISIBLE);
-        caLastRead = 0;
-        renderEnergy();
-        syncBackCatcher();
-    }
-
-    private void closeEnergyPage() {
-        if (energyScroll != null) energyScroll.setVisibility(View.GONE);
-        if (contentRef != null) contentRef.setVisibility(View.VISIBLE);
-        if (tabBarRef != null) tabBarRef.setVisibility(View.VISIBLE);
-        syncBackCatcher();
-    }
-
-    private void buildDrivePage(LinearLayout page) {
-        TextView back = tv("← 返回", 16, cAccent, true);
-        back.setPadding(0, dp(12), 0, dp(4));
-        back.setOnClickListener(v -> closeDrivePage());
-        page.addView(back);
-        page.addView(tv("行驶服务", 24, cText, true));
-        note(page, "CA SDK 直连 · 2 秒刷新 · 六列卡片 · 驻车/未充电时部分信号是无效或默认值；totalCurrent 是充电侧电流，行驶放电时为 0");
-        buildKeyGrid(page, DRIVE_KEYS, driveVals);
-    }
-
-    private void buildEnergyPage(LinearLayout page) {
-        TextView back = tv("← 返回", 16, cAccent, true);
-        back.setPadding(0, dp(12), 0, dp(4));
-        back.setOnClickListener(v -> closeEnergyPage());
-        page.addView(back);
-        page.addView(tv("能量电池服务", 24, cText, true));
-        note(page, "CA SDK 直连 · 2 秒刷新 · 六列卡片 · 部分信号在驻车/未充电时是无效值");
-        buildKeyGrid(page, ENERGY_KEYS, energyVals);
-    }
-
-    /** 六列卡片网格。 */
-    private void buildKeyGrid(LinearLayout page, DK[] keys, LinkedHashMap<String, TextView> vals) {
-        vals.clear();
-        final int COLS = Math.max(1, Math.min(6, pageWidth / dp(168)));
-        for (int start = 0; start < keys.length; start += COLS) {
-            LinearLayout row = new LinearLayout(ctx);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            rlp.topMargin = dp(8);
-            page.addView(row, rlp);
-
-            for (int j = 0; j < COLS; j++) {
-                int idx = start + j;
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-                if (j > 0) lp.leftMargin = dp(8);
-                if (idx >= keys.length) {
-                    row.addView(new View(ctx), lp);
-                    continue;
-                }
-                DK dk = keys[idx];
-                LinearLayout box = new LinearLayout(ctx);
-                box.setOrientation(LinearLayout.VERTICAL);
-                box.setBackground(round(cCard, cBorder, 12));
-                box.setPadding(dp(12), dp(9), dp(12), dp(9));
-                TextView k = tv(dk.label, 14, cSub, false);
-                k.setMaxLines(2);
-                box.addView(k);
-                TextView v = tv("—", 14, cText, true);
-                v.setSingleLine(false);
-                v.setMaxLines(3);
-                v.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                v.setPadding(0, dp(2), 0, 0);
-                box.addView(v);
-                row.addView(box, lp);
-                vals.put(dk.key, v);
-            }
-        }
-    }
-
-    private void renderDrive() {
-        renderKeyGrid(DRIVE_KEYS, driveVals);
-    }
-
-    private void renderEnergy() {
-        renderKeyGrid(ENERGY_KEYS, energyVals);
-    }
-
-    private void renderKeyGrid(DK[] keys, LinkedHashMap<String, TextView> vals) {
-        if (vals.isEmpty()) return;
-        for (DK dk : keys) {
-            TextView v = vals.get(dk.key);
-            if (v == null) continue;
-            String val = caDrive.get(dk.key);
-            String text = (val == null || val.isEmpty()) ? "—"
-                    : (dk.unit.isEmpty() ? val : val + " " + dk.unit);
-            if (!text.contentEquals(v.getText())) v.setText(text);
         }
     }
 
@@ -2084,7 +1897,8 @@ public class Q07Plugin implements Plugin {
             this.view = view;
             this.key = key;
             view.addOnAttachStateChangeListener(this);
-            animator.setDuration(380);
+            // 电池功率/电流高频刷新时缩短过渡，避免数值一直追着旧值跑。
+            animator.setDuration(("电池功率".equals(key) || "电池电流".equals(key)) ? 80 : 380);
             animator.setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator());
             animator.addUpdateListener(a -> {
                 float f = a.getAnimatedFraction();
@@ -4196,6 +4010,73 @@ public class Q07Plugin implements Plugin {
         }
     }
 
+    private void autoStartHudTakeoverIfNeeded() {
+        if (!sp.getBoolean("hud_takeover", false)) return;
+        if (HudTakeover.isRunning()) return;
+        if (HudProxyVpnService.isSniffRunning()) return;
+        if (android.net.VpnService.prepare(ctx) != null) {
+            Log.w(TAG, "HUD takeover auto-start skipped: VPN consent missing");
+            return;
+        }
+        Log.i(TAG, "HUD takeover auto-start");
+        startHudTakeover();
+    }
+
+    private void startHudTakeover() {
+        if (HudProxyVpnService.isSniffRunning()) {
+            toast("请先关闭「原车画面」里的流劫持开关");
+            sp.edit().putBoolean("hud_takeover", false).apply();
+            syncingTakeoverSwitch = true;
+            if (swHudTakeover != null) swHudTakeover.setChecked(false);
+            syncingTakeoverSwitch = false;
+            return;
+        }
+        hudDebugAuto = false;
+        hudDebugManual = false;
+        hudAutoPaused = false;
+        hudAutoSide = 0;
+        hudAutoSuppressed = false;
+        hudAutoPlainFallback = false;
+        hudAutoOffAt = 0;
+        try { HudTestPush.stop(); } catch (Throwable ignored) {}
+        try { HudCameraPush.stop(); } catch (Throwable ignored) {}
+        try { LaneSrCapture.stop(); } catch (Throwable ignored) {}
+        suppressNaviHud(false);
+        float bright = Math.max(0.5f, Math.min(3.0f, sp.getFloat("hud_bright", 1.5f)));
+        if (tvHudTakeover != null) tvHudTakeover.setText("状态：启动中...");
+        HudTakeover.start(ctx, camera, bright, s -> ui.post(() -> {
+            if (tvHudTakeover != null) tvHudTakeover.setText("状态：" + s);
+            if (s != null && (s.startsWith("接管失败") || s.startsWith("握手失败")
+                    || s.startsWith("接管中断"))) {
+                sp.edit().putBoolean("hud_takeover", false).apply();
+                stopHudTakeoverInternal(true);
+                toast(s);
+            }
+        }));
+        HudProxyVpnService.startTakeover(ctx);
+        handleHudTurn();
+        syncSoaSubscriptions();
+    }
+
+    private void stopHudTakeover() {
+        sp.edit().putBoolean("hud_takeover", false).apply();
+        stopHudTakeoverInternal(true);
+    }
+
+    private void stopHudTakeoverInternal(boolean stopVpn) {
+        HudTakeover.stop();
+        if (stopVpn) {
+            try { HudProxyVpnService.stop(); } catch (Throwable ignored) {}
+        }
+        syncSoaSubscriptions();
+        hudAutoSide = 0;
+        hudAutoOffAt = 0;
+        syncingTakeoverSwitch = true;
+        if (swHudTakeover != null) swHudTakeover.setChecked(false);
+        syncingTakeoverSwitch = false;
+        if (tvHudTakeover != null) tvHudTakeover.setText("状态：已关闭");
+    }
+
     private void hudStatus(String s) {
         hudStatusText = s;
         if (tvHudStatus != null) tvHudStatus.setText(s);
@@ -4362,6 +4243,37 @@ public class Q07Plugin implements Plugin {
     /** 转向灯联动 HUD：摄像头页开关或 HUD 页调试联动任一开启时生效，灯灭（含延时）后停止并恢复 SR。 */
     private void handleHudTurn() {
         if (turn == 0) hudAutoPaused = false;
+        if (HudTakeover.isRunning()) {
+            if (hudDebugManual || !cameraMasterOn() || !cameraHudOn()) {
+                if (hudAutoSide != 0) {
+                    hudAutoSide = 0;
+                    hudAutoOffAt = 0;
+                    HudTakeover.setCameraSide(0);
+                }
+                return;
+            }
+            int desired = turn == 1 ? CameraOverlay.SIDE_LEFT
+                    : turn == 2 ? CameraOverlay.SIDE_RIGHT : 0;
+            if (desired != 0) {
+                hudAutoOffAt = 0;
+                if (hudAutoSide != desired) {
+                    hudAutoSide = desired;
+                    HudTakeover.setCameraSide(desired);
+                }
+            } else if (hudAutoSide != 0) {
+                long now = System.currentTimeMillis();
+                if (hudAutoOffAt == 0) {
+                    hudAutoOffAt = now + Math.max(0, delayMs);
+                    Log.i(TAG, "HUD takeover camera off scheduled in " + delayMs
+                            + "ms side=" + hudAutoSide);
+                } else if (now >= hudAutoOffAt) {
+                    hudAutoSide = 0;
+                    hudAutoOffAt = 0;
+                    HudTakeover.setCameraSide(0);
+                }
+            }
+            return;
+        }
         boolean armed;
         if (hudDebugManual) {
             armed = false;
@@ -4564,6 +4476,41 @@ public class Q07Plugin implements Plugin {
     }
 
     private void buildHudPage(LinearLayout page) {
+        LinearLayout takeover = card("HUD 接管（原车 SR/地图 + 功率）");
+        boolean takeoverSaved = sp.getBoolean("hud_takeover", false);
+        swHudTakeover = new Switch(ctx);
+        styleSwitch(swHudTakeover, "接管 HUD 画面：左侧保留原车 SR/地图，右侧显示实时输出功率");
+        swHudTakeover.setChecked(HudTakeover.isRunning() || takeoverSaved);
+        swHudTakeover.setOnCheckedChangeListener((b, checked) -> {
+            if (syncingTakeoverSwitch) return;
+            sp.edit().putBoolean("hud_takeover", checked).apply();
+            if (checked) startHudTakeover();
+            else stopHudTakeover();
+        });
+        takeover.addView(swHudTakeover);
+        tvHudTakeover = tv(HudTakeover.isRunning() ? "状态：接管中"
+                : (takeoverSaved ? "状态：等待自动启动" : "状态：未开启"), 13, cSub, false);
+        tvHudTakeover.setTypeface(Typeface.MONOSPACE);
+        tvHudTakeover.setPadding(0, dp(6), 0, 0);
+        takeover.addView(tvHudTakeover);
+        deviceInfo(takeover, "手动开关，状态会自动保存：下次上车/开机自动启动接管。开启后由本应用接管 10002 图像流：左侧直接复用原车 250×220 SR/地图帧，右侧显示 BCU 实时输出功率；打转向灯时右侧切补盲摄像头并叠加功率角标。关闭后恢复原车直连。");
+        final HudLayoutEditor editor = new HudLayoutEditor(ctx);
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        elp.topMargin = dp(10);
+        takeover.addView(editor, elp);
+        note(takeover, "HUD 画面 753×254：拖动橙色「功率仪表」("
+                + HudTakeover.POWER_W + "×" + HudTakeover.POWER_H
+                + ") 或蓝色「转向角标」(" + HudTakeover.BADGE_W + "×" + HudTakeover.BADGE_H
+                + ") 调整位置，松手即保存并实时生效。");
+        Button resetHud = mkButton("重置位置", false);
+        resetHud.setOnClickListener(v -> {
+            editor.reset();
+            toast("已重置 HUD 元素位置");
+        });
+        takeover.addView(resetHud);
+        page.addView(takeover);
+
         LinearLayout hijack = card("原车画面");
         swHudSniff = new Switch(ctx);
         styleSwitch(swHudSniff, "通过本地 VPN 拦截并转发 HUD 数据");
@@ -4571,6 +4518,10 @@ public class Q07Plugin implements Plugin {
         swHudSniff.setOnCheckedChangeListener((b, checked) -> {
             if (syncingSniffSwitch) return;
             if (checked) {
+                if (HudTakeover.isRunning()) {
+                    sp.edit().putBoolean("hud_takeover", false).apply();
+                    stopHudTakeoverInternal(false);
+                }
                 try { HudTestPush.stop(); } catch (Throwable ignored) {}
                 HudProxyVpnService.startSniff(ctx);
                 if (tvHudSniff != null) tvHudSniff.setText("状态：正在启动原车流劫持...");
@@ -4678,6 +4629,7 @@ public class Q07Plugin implements Plugin {
                 hudRunBright = b;
                 sp.edit().putFloat("hud_bright", b).apply();
                 HudTestPush.setBrightness(b);
+                HudTakeover.setBrightness(b);
             }
         });
 
@@ -6435,14 +6387,20 @@ public class Q07Plugin implements Plugin {
                     screenOn = true;
                     onUnlocked();
                 }
-                if (soa == null) initSoa();
                 // 只有帮我方页面/悬浮面板/副驾投屏真正显示时才轮询数据和刷新 UI；
-                // 否则既省 SOA/CA 调用，也省主线程格式化与 TextView 更新（转向灯线程独立运行不受影响）。
-                boolean uiActive = uiVisible
-                        || (panel != null && (panel.isShown() || panel.isAuxShown()))
-                        || (presentation != null && presentation.isShowing());
+                // 后台只保留 HUD 接管所需的 BCU_OPER/车速回调，转向灯回调独立运行。
+                boolean uiActive = dataUiActive();
+                if (soa == null && (uiActive || HudTakeover.isRunning())) initSoa();
+                syncSoaSubscriptions();
                 if (uiActive) {
-                    if (soaReady) poll();
+                    if (soaReady) {
+                        long mono = android.os.SystemClock.elapsedRealtime();
+                        // 回调正常时把 SOA 轮询降为 2 秒兜底；未收到回调前保持 500ms 轮询。
+                        if (!soaEventSeen || mono - soaLastPollAt >= 2000L) {
+                            soaLastPollAt = mono;
+                            poll();
+                        }
+                    }
                     caMaybeBind();
                     caRead();
                     camFrames = camera == null ? -1 : camera.frames();
@@ -6475,6 +6433,7 @@ public class Q07Plugin implements Plugin {
 
     private void onLocked() {
         Log.i(TAG, "lock (backlight off): release cameras");
+        syncSoaSubscriptions();
         try { camera.hide(); } catch (Throwable ignored) {}
         try { camera.release(); } catch (Throwable ignored) {}
         finishHostUi();
@@ -6482,6 +6441,7 @@ public class Q07Plugin implements Plugin {
 
     private void onUnlocked() {
         Log.i(TAG, "unlock (backlight on): preconnect cameras");
+        syncSoaSubscriptions();
         try {
             camera.reloadLayout();
             camera.preconnect(preconnectMask());
@@ -6505,10 +6465,15 @@ public class Q07Plugin implements Plugin {
 
     // ---------------------------------------------------------------- 转向灯高频线程
 
+    private final Object turnLock = new Object();
     private long lastOnAt, lastTurnOnAt;
     private int lastOnTurn;
     private long flashInterval = 800L;
     private int lastRawTurn = -1;
+    private volatile boolean turnEventSeen;
+    private volatile long turnEventAt;
+    private volatile IBinder turnEventBinderRef;
+    private long turnSanityAt;
 
     private void startTurnWorker() {
         if (turnWorker != null && turnWorker.isAlive()) return;
@@ -6517,8 +6482,9 @@ public class Q07Plugin implements Plugin {
     }
 
     /**
-     * 转向灯单独用高频线程读（只读 1 个属性，约 20ms 一次 HIDL 往返），
-     * 把发现延迟从 500ms 压到约 90ms；数据轮询继续 500ms 跑其他属性。
+     * 转向灯：优先用虚拟车车灯服务的 NTF 回调（vehicle.light.turnLiInfo，事件名即 key），
+     * 回调收到过事件后把 SOA 高频轮询降为 1 秒兜底；未收到回调前保持原 40ms 轮询。
+     * 数据轮询继续 500ms 跑其他属性。
      */
     private void turnLoop() {
         while (running) {
@@ -6527,33 +6493,21 @@ public class Q07Plugin implements Plugin {
                     Thread.sleep(500);
                     continue;
                 }
-                if (soa != null && soaReady) {
+                boolean callbackActive = turnEventSeen;
+                long now = System.currentTimeMillis();
+                boolean callbackFresh = callbackActive && now - turnEventAt < 3000L;
+                boolean shouldRead = !callbackActive
+                        || (!callbackFresh && now - turnSanityAt >= 1000L);
+                if (soa != null && soaReady && shouldRead) {
+                    turnSanityAt = now;
                     int[] a = read(ID_TURN_LI);
                     if (a != null) {
-                        int raw = (a.length > 0 && a[0] == 1) ? 1
-                                : ((a.length > 1 && a[1] == 1) ? 2 : 0);
-                        long now = System.currentTimeMillis();
-                        if (raw != 0) {
-                            long gap = lastTurnOnAt > 0 ? now - lastTurnOnAt : -1;
-                            if (gap > 1200) {
-                                // 上一次打灯已经过去一段时间：算新的一次，解除 ✕ 的"本周期不弹"
-                                camera.clearDismiss();
-                                lastTurn = -1;
-                            }
-                            if (gap > 200 && gap < 1200) flashInterval = gap;
-                            lastTurnOnAt = now;
-                            lastOnAt = now;
-                            lastOnTurn = raw;
-                        }
-                        // 闪烁去抖：灭灯后保持 0.9~2.5 秒，避免跟着双闪一开一关
-                        long hold = Math.max(900L, Math.min(2500L, (long) (flashInterval * 1.7)));
-                        turn = (now - lastOnAt < hold) ? lastOnTurn : 0;
-                        if (raw != lastRawTurn) {
-                            lastRawTurn = raw;
-                            Log.i(TAG, "turn raw=" + raw + " eff=" + turn + " flash=" + flashInterval);
-                        }
-                        handleTurn();
+                        int raw = rawTurn(a.length > 0 && a[0] == 1,
+                                a.length > 1 && a[1] == 1);
+                        applyTurnRaw(raw, false);
                     }
+                } else if (callbackActive) {
+                    applyTurnExpiry();
                 }
             } catch (Throwable ignored) {
             }
@@ -6565,21 +6519,162 @@ public class Q07Plugin implements Plugin {
         }
     }
 
+    private void applyTurnRaw(int raw, boolean fromEvent) {
+        synchronized (turnLock) {
+            long now = System.currentTimeMillis();
+            if (raw != 0) {
+                long gap = lastTurnOnAt > 0 ? now - lastTurnOnAt : -1;
+                if (gap > 1200) {
+                    // 上一次打灯已经过去一段时间：算新的一次，解除 ✕ 的"本周期不弹"
+                    camera.clearDismiss();
+                    lastTurn = -1;
+                }
+                if (gap > 200 && gap < 1200) flashInterval = gap;
+                lastTurnOnAt = now;
+                lastOnAt = now;
+                lastOnTurn = raw;
+            }
+            // 闪烁去抖：灭灯后保持 0.9~2.5 秒，避免跟着双闪一开一关
+            long hold = Math.max(900L, Math.min(2500L, (long) (flashInterval * 1.7)));
+            turn = (now - lastOnAt < hold) ? lastOnTurn : 0;
+            if (raw != lastRawTurn) {
+                lastRawTurn = raw;
+                Log.i(TAG, "turn raw=" + raw + " eff=" + turn
+                        + " flash=" + flashInterval + (fromEvent ? " [event]" : ""));
+            }
+            handleTurn();
+        }
+    }
+
+    private void applyTurnExpiry() {
+        synchronized (turnLock) {
+            long now = System.currentTimeMillis();
+            long hold = Math.max(900L, Math.min(2500L, (long) (flashInterval * 1.7)));
+            turn = (now - lastOnAt < hold) ? lastOnTurn : 0;
+            handleTurn();
+        }
+    }
+
+    private void onCaTurnEvent(String event, String msg) {
+        if (!running || event == null || !CA_TURN_EVENT_KEY.equals(event)) return;
+        int raw = parseTurnEvent(msg);
+        if (raw < 0) return;
+        turnEventAt = System.currentTimeMillis();
+        if (!turnEventSeen) {
+            turnEventSeen = true;
+            Log.i(TAG, "CA_TURN_EVENT onEvent key=" + event + " data=" + msg);
+        }
+        if (!screenOn) return;
+        applyTurnRaw(raw, true);
+    }
+
+    /** 左右同时点亮（双闪）不算单侧转向，避免双闪误弹左转画面。 */
+    private static int rawTurn(boolean left, boolean right) {
+        if (left && right) return 0;
+        return left ? 1 : (right ? 2 : 0);
+    }
+
+    private static int parseTurnEvent(String msg) {
+        if (msg == null) return -1;
+        String s = msg.trim();
+        if (s.isEmpty()) return -1;
+        try {
+            JSONObject o = new JSONObject(s);
+            if (o.has("value")) s = o.optString("value", "").trim();
+        } catch (Throwable ignored) {
+        }
+        if (s.startsWith("[")) {
+            try {
+                JSONArray a = new JSONArray(s);
+                boolean left = a.length() > 0 && a.optInt(0, 0) == 1;
+                boolean right = a.length() > 1 && a.optInt(1, 0) == 1;
+                return rawTurn(left, right);
+            } catch (Throwable ignored) {
+            }
+            return -1;
+        }
+        if ("0".equals(s) || "1".equals(s) || "2".equals(s)) {
+            return Integer.parseInt(s);
+        }
+        return -1;
+    }
+
+    /** 向 ICaSdkService 注册虚拟车 key 事件（transaction=3，同步）。 */
+    private void caRegisterTurnEvent(IBinder b) {
+        if (b == null || !b.isBinderAlive()) return;
+        if (turnEventBinderRef == b) return;
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(CA_IFACE);
+            data.writeString(CA_CALLER);
+            data.writeString("virtual_vehicle");
+            data.writeString(CA_TURN_EVENT_KEY);
+            data.writeStrongBinder(caTurnEventBinder);
+            if (!b.transact(3, data, reply, 0)) {
+                Log.w(TAG, "CA_TURN_EVENT add transact=false");
+                return;
+            }
+            reply.readException();
+            turnEventBinderRef = b;
+            turnEventSeen = false;
+            Log.i(TAG, "CA_TURN_EVENT add ok key=" + CA_TURN_EVENT_KEY);
+        } catch (Throwable t) {
+            Log.w(TAG, "CA_TURN_EVENT add failed: " + t);
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    /** 取消注册虚拟车 key 事件（transaction=4，同步）。 */
+    private void caUnregisterTurnEvent() {
+        IBinder b = turnEventBinderRef;
+        turnEventBinderRef = null;
+        turnEventSeen = false;
+        if (b == null || !b.isBinderAlive()) return;
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(CA_IFACE);
+            data.writeString(CA_CALLER);
+            data.writeString("virtual_vehicle");
+            data.writeString(CA_TURN_EVENT_KEY);
+            data.writeStrongBinder(caTurnEventBinder);
+            b.transact(4, data, reply, 0);
+            reply.readException();
+            Log.i(TAG, "CA_TURN_EVENT removed key=" + CA_TURN_EVENT_KEY);
+        } catch (Throwable t) {
+            Log.w(TAG, "CA_TURN_EVENT remove failed: " + t);
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
     private void poll() {
-        int[] a;
-        if ((a = read(ID_GEAR_POSN)) != null && a.length >= 1) {
+        for (int id : SOA_POLL_IDS) {
+            int[] a = read(id);
+            if (a != null) applySoaValue(id, a);
+        }
+    }
+
+    private void applySoaValue(int id, int[] a) {
+        long mono = android.os.SystemClock.elapsedRealtime();
+        if (id == ID_GEAR_POSN && a.length >= 1) {
             gear = a[0];
             gearInvalid = a.length > 1 ? a[1] : 0;
-            panelGearAt = android.os.SystemClock.elapsedRealtime();
-        }
-        if ((a = read(ID_VEH_SPD)) != null && a.length >= 1) speed = a[0] * 0.1f;
-        if ((a = read(ID_POWER_SHIFT)) != null && a.length >= 1) powerShift = a[0];
-        if ((a = read(ID_RESI_MILG)) != null && a.length >= 1) {
+            panelGearAt = mono;
+        } else if (id == ID_VEH_SPD && a.length >= 1) {
+            speed = a[0] * 0.1f;
+        } else if (id == ID_POWER_SHIFT && a.length >= 1) {
+            powerShift = a[0];
+        } else if (id == ID_RESI_MILG && a.length >= 1) {
             range = a[0];
-            panelRangeAt = android.os.SystemClock.elapsedRealtime();
-        }
-        if ((a = read(ID_TOTAL_MILG)) != null && a.length >= 1) odo = a[0];
-        if ((a = read(ID_BCU_OPER)) != null && a.length > 9) {
+            panelRangeAt = mono;
+        } else if (id == ID_TOTAL_MILG && a.length >= 1) {
+            odo = a[0];
+        } else if (id == ID_BCU_OPER && a.length > 9) {
             // BCU_OPER_PRM 字段含义来自 sdkservice DriveModel/EnergyRecycleModel：
             // [0]=总压(0.1V) [1]=总电流(0.1A，偏置 10000，原始值 <10000=充电、>10000=放电)
             // [3]/[4]=剩余可用能量(0.1kWh) [9]=预计放电时间(min) [12]/[13]=最大放电功率
@@ -6587,28 +6682,23 @@ public class Q07Plugin implements Plugin {
             // 原始 BCU[1] 偏置 10000：<10000 为充电、>10000 为放电；显示上翻转成 正=充电 / 负=放电
             bcuCurrent = (10000 - a[1]) / 10f;
             bcuPowerW = packVolt * bcuCurrent;
-            panelPowerAt = android.os.SystemClock.elapsedRealtime();
+            panelPowerAt = mono;
             bcuRemainMin = a[9];
             if (a.length > 4) bcuEnergyX10 = a[4];
-        }
-        if ((a = read(ID_PT_LAMP)) != null && a.length > 25) {
+        } else if (id == ID_PT_LAMP && a.length > 25) {
             soc = a[25];
-            panelSocAt = android.os.SystemClock.elapsedRealtime();
-        }
-        if ((a = read(ID_VCU_STS)) != null && a.length > 21) {
+            panelSocAt = mono;
+        } else if (id == ID_VCU_STS && a.length > 21) {
             vcuSts0 = a[0];
             vcuSts21 = a[21];
             charging = (vcuSts0 == 2) || (vcuSts21 == 9);
-        }
-        if ((a = read(ID_PDU_OPER)) != null && a.length > 15) {
+        } else if (id == ID_PDU_OPER && a.length > 15) {
             busX10 = a[8];   // [8]/[13] = 母线电压 ×0.1V（与 BCU[0] 一致）
-        }
-        if ((a = read(ID_ENG_THML)) != null && a.length > 8) {
+        } else if (id == ID_ENG_THML && a.length > 8) {
             rpm = a[8];
-            panelRpmAt = android.os.SystemClock.elapsedRealtime();
+            panelRpmAt = mono;
             rpmTarget = a[4];
-        }
-        if ((a = read(ID_REEV_OPER)) != null) {
+        } else if (id == ID_REEV_OPER) {
             for (int i = 0; i < reev.length && i < a.length; i++) reev[i] = a[i];
         }
     }
@@ -6664,18 +6754,22 @@ public class Q07Plugin implements Plugin {
         try {
             Object p = mGet.invoke(soa, id);
             if (p == null) return null;
-            Object v = mVal.invoke(p);
-            if (v instanceof int[]) return (int[]) v;
-            if (v instanceof Object[]) {
-                Object[] a = (Object[]) v;
-                int[] r = new int[a.length];
-                for (int i = 0; i < a.length; i++)
-                    r[i] = a[i] instanceof Number ? ((Number) a[i]).intValue() : 0;
-                return r;
-            }
-            if (v instanceof Number) return new int[]{((Number) v).intValue()};
+            return toIntArray(mVal.invoke(p));
         } catch (Throwable ignored) {
         }
+        return null;
+    }
+
+    private static int[] toIntArray(Object v) {
+        if (v instanceof int[]) return (int[]) v;
+        if (v instanceof Object[]) {
+            Object[] a = (Object[]) v;
+            int[] r = new int[a.length];
+            for (int i = 0; i < a.length; i++)
+                r[i] = a[i] instanceof Number ? ((Number) a[i]).intValue() : 0;
+            return r;
+        }
+        if (v instanceof Number) return new int[]{((Number) v).intValue()};
         return null;
     }
 
@@ -6718,7 +6812,7 @@ public class Q07Plugin implements Plugin {
                     sb.append("]}");
                     params = sb.toString();
                 } else {
-                    params = caParams();
+                    params = "{\"pkeys\":[]}";
                 }
                 Log.i(TAG, "TEST_CA params=" + params);
                 Parcel data = Parcel.obtain();
@@ -6766,15 +6860,22 @@ public class Q07Plugin implements Plugin {
                                 @Override public void binderDied() {
                                     caBinder = null;
                                     caOk = false;
+                                    if (turnEventBinderRef == binder) {
+                                        turnEventBinderRef = null;
+                                        turnEventSeen = false;
+                                    }
                                 }
                             }, 0);
                         } catch (Throwable ignored) {}
                         Log.i(TAG, "CA connected");
+                        new Thread(() -> caRegisterTurnEvent(binder), "q07-ca-turn").start();
                     }
                     @Override public void onServiceDisconnected(ComponentName name) {
                         caBinder = null;
                         caOk = false;
                         caBinding = false;
+                        turnEventBinderRef = null;
+                        turnEventSeen = false;
                         Log.w(TAG, "CA disconnected");
                     }
                 };
@@ -6877,8 +6978,7 @@ public class Q07Plugin implements Plugin {
         if (now - caLastRead < 2000) return;
         caLastRead = now;
 
-        // 仅为可见页面和悬浮窗已选指标取数，
-        // 行驶/能量全屏页取各自清单，接口详细页只取该服务的 key。
+        // 仅为可见页面和悬浮窗已选指标取数；接口详细页只取该服务的 key。
         java.util.LinkedHashSet<String> keys = new java.util.LinkedHashSet<>();
         boolean stripActive = panel != null && (panel.isShown() || panel.isAuxShown());
         boolean base = uiVisible || stripActive;
@@ -6887,12 +6987,6 @@ public class Q07Plugin implements Plugin {
         if (base) {
             keys.add("vehicle.drive.totalCurrent");
             keys.add("vehicle.drive.totalVoltage");
-        }
-        if (driveScroll != null && driveScroll.getVisibility() == View.VISIBLE) {
-            for (DK dk : DRIVE_KEYS) keys.add(dk.key);
-        }
-        if (energyScroll != null && energyScroll.getVisibility() == View.VISIBLE) {
-            for (DK dk : ENERGY_KEYS) keys.add(dk.key);
         }
         List<String> detail = apiPoll;
         Set<String> detailSet = detail == null ? null : new HashSet<>(detail);
@@ -7005,7 +7099,9 @@ public class Q07Plugin implements Plugin {
             mGet = c.getMethod("getProperty", int.class);
             Class<?> pc = Class.forName("com.incall.soabridge.bean.SoaClientProperty", false, l);
             mVal = pc.getMethod("getPropertyValue");
+            mPropId = pc.getMethod("getPropertyId");
             soaReady = mVal != null;
+            if (soaReady) setupSoaListener(l);
             ui.post(() -> {
                 if (tvStatus != null) {
                     tvStatus.setText("  ·  v" + appVersionName() + (soaReady ? " · SOA 就绪" : ""));
@@ -7016,7 +7112,149 @@ public class Q07Plugin implements Plugin {
         }
     }
 
+    /** 注册 SOA 属性变化回调（NativeClient.setListener + subscribeProperty），BTW 和现有轮询共用同一套解析。 */
+    private void setupSoaListener(ClassLoader l) {
+        try {
+            final Class<?> listenerCls = Class.forName(
+                    "com.incall.soabridge.impl.SoaBridgeServiceManagement.SoaBridgeNativeClient$PropertyHalListener",
+                    false, l);
+            soaHalListener = java.lang.reflect.Proxy.newProxyInstance(l, new Class<?>[]{listenerCls},
+                    (proxy, method, args) -> {
+                        String name = method.getName();
+                        if ("onSoaBridgePropertyChange".equals(name)
+                                && args != null && args.length == 1 && args[0] != null) {
+                            Object arg = args[0];
+                            if (arg instanceof java.util.List) {
+                                for (Object o : (java.util.List<?>) arg) onSoaPropertyEvent(o);
+                            } else {
+                                onSoaPropertyEvent(arg);
+                            }
+                            return null;
+                        }
+                        if ("toString".equals(name)) return "q07SoaListener";
+                        if ("hashCode".equals(name)) return System.identityHashCode(proxy);
+                        if ("equals".equals(name)) return args != null && args.length == 1 && proxy == args[0];
+                        return null;
+                    });
+            mSoaSetListener = soa.getClass().getMethod("setListener", listenerCls);
+            mSoaSubscribe = soa.getClass().getMethod("subscribeProperty", int.class);
+            mSoaUnsubscribe = soa.getClass().getMethod("unSubscribeProperty", int.class);
+            mSoaSetListener.invoke(soa, soaHalListener);
+            Log.i(TAG, "SOA listener installed");
+        } catch (Throwable t) {
+            Log.w(TAG, "SOA listener setup: " + t);
+        }
+    }
+
+    private void scheduleSoaRender() {
+        synchronized (soaRenderLock) {
+            if (!soaRenderPending) {
+                soaRenderPending = true;
+                ui.postDelayed(soaRender, 40L);
+            }
+        }
+    }
+
+    private void onSoaPropertyEvent(Object prop) {
+        if (prop == null || !screenOn) return;
+        if (!dataUiActive() && !HudTakeover.isRunning()) return;
+        try {
+            int eventId = ((Number) mPropId.invoke(prop)).intValue();
+            int id = soaReadIdForEvent(eventId);
+            if (id < 0) return;
+            int[] a = toIntArray(mVal.invoke(prop));
+            if (a == null) return;
+            boolean first = !soaEventSeen;
+            soaEventSeen = true;
+            applySoaValue(id, a);
+            if (first) {
+                Log.i(TAG, "SOA callback active id=0x" + Integer.toHexString(id));
+            }
+            if (HudTakeover.isRunning() && (id == ID_BCU_OPER || id == ID_VEH_SPD)) {
+                HudTakeover.updatePower(bcuPowerW, currentBcuDir());
+            }
+            // 后台没有数据页/悬浮面板时不刷新 UI；HUD 功率在上面已单独更新。
+            if (dataUiActive()) {
+                // 节流合并：最多约每 40ms 刷新一次界面，连续高频事件不会互相推迟。
+                scheduleSoaRender();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void teardownSoaListener() {
+        ui.removeCallbacks(soaRender);
+        synchronized (soaRenderLock) { soaRenderPending = false; }
+        try {
+            if (soa != null && mSoaSetListener != null) {
+                mSoaSetListener.invoke(soa, new Object[]{null});
+            }
+        } catch (Throwable ignored) {
+        }
+        synchronized (soaSubLock) {
+            java.util.Arrays.fill(soaEventSubscribed, false);
+        }
+        mSoaSubscribe = null;
+        mSoaUnsubscribe = null;
+        soaHalListener = null;
+        soaEventSeen = false;
+    }
+
+    private boolean dataUiActive() {
+        return uiVisible
+                || (panel != null && (panel.isShown() || panel.isAuxShown()))
+                || (presentation != null && presentation.isShowing());
+    }
+
+    /**
+     * 按当前可见状态动态订阅 SOA 事件：
+     * - 数据页/悬浮面板/副驾屏可见：订阅全部数据项；
+     * - 仅 HUD 接管常驻：只订阅 BCU_OPER（输出功率）和车速；
+     * - 屏幕关闭或全部关闭：全部取消订阅（转向灯走独立 CA 事件，不受影响）。
+     */
+    private void syncSoaSubscriptions() {
+        if (!soaReady || soa == null || mSoaSubscribe == null || mSoaUnsubscribe == null) return;
+        boolean full = screenOn && dataUiActive();
+        boolean hud = screenOn && HudTakeover.isRunning();
+        synchronized (soaSubLock) {
+            boolean changedAny = false;
+            int active = 0;
+            for (int i = 0; i < SOA_EVENT_IDS.length; i++) {
+                int id = SOA_EVENT_IDS[i];
+                boolean want = full || (hud && (id == EV_BCU_OPER || id == EV_VEH_SPD));
+                if (want == soaEventSubscribed[i]) {
+                    if (want) active++;
+                    continue;
+                }
+                try {
+                    if (want) mSoaSubscribe.invoke(soa, id);
+                    else mSoaUnsubscribe.invoke(soa, id);
+                    soaEventSubscribed[i] = want;
+                    changedAny = true;
+                    if (want) active++;
+                } catch (Throwable t) {
+                    Log.w(TAG, "SOA sub " + (want ? "add " : "del ") + "0x"
+                            + Integer.toHexString(id) + ": " + t);
+                }
+            }
+            if (changedAny) {
+                Log.i(TAG, "SOA subscriptions active=" + active
+                        + " full=" + full + " hud=" + hud);
+            }
+        }
+    }
+
     // ================================================================ 渲染
+
+    /** BCU 电流为正只说明能量流入电池：车辆仍在行驶时判为能量回收，驻车时才判为充电。 */
+    private String currentBcuDir() {
+        if (packVolt <= 0) return "—";
+        boolean isCharging = charging || (caOk && caCurrent > 0.5f);
+        boolean regenMove = !isCharging && speed >= 2 && bcuCurrent > 0.2f;
+        if (bcuCurrent > 0.2f) return regenMove ? "回收" : "充电";
+        if (bcuCurrent < -0.2f) return "放电";
+        return "静置";
+    }
 
     private void render() {
         if (tvStatus == null) return;
@@ -7041,11 +7279,7 @@ public class Q07Plugin implements Plugin {
         setVal("充电状态", dir);
         setVal("电池电压", packVolt > 0 ? String.format(Locale.US, "%.1f V", packVolt) : "—");
         setVal("电池电流", packVolt > 0 ? String.format(Locale.US, "%+.1f A", bcuCurrent) : "—");
-        // BCU 电流为正只说明能量流入电池：车辆仍在行驶时判为能量回收，驻车时才判为充电。
-        boolean regenMove = !isCharging && speed >= 2 && bcuCurrent > 0.2f;
-        String bcuDir = packVolt <= 0 ? "—"
-                : (bcuCurrent > 0.2f ? (regenMove ? "回收" : "充电")
-                : (bcuCurrent < -0.2f ? "放电" : "静置"));
+        String bcuDir = currentBcuDir();
         String bcuPowerText;
         if (packVolt <= 0) {
             bcuPowerText = "—";
@@ -7058,6 +7292,7 @@ public class Q07Plugin implements Plugin {
             bcuPowerText = String.format(Locale.US, "%+d W", Math.round(bcuPowerW));
         }
         setVal("电池功率", bcuPowerText);
+        HudTakeover.updatePower(bcuPowerW, bcuDir);
         if (flow != null) {
             flow.display(bcuDir);
         }
@@ -7084,8 +7319,6 @@ public class Q07Plugin implements Plugin {
         setVal("目标转速", rpmTarget + " rpm");
         setVal("增程器", reev[0] + " / " + reev[1] + " / " + reev[2] + " / " + reev[6]);
         setVal("媒体", musicText);
-        if (driveScroll != null && driveScroll.getVisibility() == View.VISIBLE) renderDrive();
-        if (energyScroll != null && energyScroll.getVisibility() == View.VISIBLE) renderEnergy();
         if (apiLevel == 2 && curTab == TAB_API && uiVisible) refreshApiValues();
 
         if (tvCamStatus != null) {

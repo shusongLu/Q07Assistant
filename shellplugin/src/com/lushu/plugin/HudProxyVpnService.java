@@ -58,7 +58,12 @@ public final class HudProxyVpnService extends VpnService {
     public static final int MODE_COMPOSITE = 0;
     public static final int MODE_SNIFF = 1;
     public static final int MODE_PASSTHROUGH = 2;
+    public static final int MODE_TAKEOVER = 3;
     private static final String NATIVE_WS_KEY = "x3JJHMbDL1EzLkh9GBhXDw==";
+
+    public interface NativeFrameListener {
+        void onNativeFrame(byte[] payload, int w, int h);
+    }
 
     public interface SniffListener {
         void onMessage(int cmd, int totalLen, byte[] payload, int w, int h);
@@ -71,6 +76,9 @@ public final class HudProxyVpnService extends VpnService {
     private static volatile byte[] lastSniffPayload;
     private static volatile int lastSniffCmd, lastSniffLen, lastSniffW, lastSniffH;
     private static volatile String lastSniffNavJson;
+    private static volatile NativeFrameListener nativeFrameListener;
+    private static volatile byte[] lastTakeoverPayload;
+    private static volatile int lastTakeoverW, lastTakeoverH;
     private long lastSniffPublishNs;
     private volatile int mode = MODE_COMPOSITE;
     private final AtomicBoolean starting = new AtomicBoolean(false);
@@ -100,6 +108,11 @@ public final class HudProxyVpnService extends VpnService {
         return s != null && s.running && s.mode == MODE_PASSTHROUGH;
     }
 
+    public static boolean isTakeover() {
+        HudProxyVpnService s = instance;
+        return s != null && s.running && s.mode == MODE_TAKEOVER;
+    }
+
     /** Turn-signal stream ended: keep VPN + Java WS#1 alive, forward native SR raw to real HUD. */
     public static void enterPassthrough() {
         HudProxyVpnService s = instance;
@@ -114,14 +127,27 @@ public final class HudProxyVpnService extends VpnService {
         start(ctx, MODE_SNIFF);
     }
 
+    public static void startTakeover(Context ctx) {
+        start(ctx, MODE_TAKEOVER);
+    }
+
+    public static void setNativeFrameListener(NativeFrameListener l) {
+        nativeFrameListener = l;
+        if (l != null) {
+            byte[] p = lastTakeoverPayload;
+            int w = lastTakeoverW, h = lastTakeoverH;
+            if (p != null && w > 0 && h > 0) {
+                try { l.onNativeFrame(p, w, h); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     public static synchronized void start(Context ctx, int wantMode) {
         if (ctx == null) return;
         try {
             HudProxyVpnService cur = instance;
             if (cur != null && cur.running && cur.mode == wantMode) return;
-            if (cur != null && cur.running
-                    && ((cur.mode == MODE_PASSTHROUGH && wantMode == MODE_COMPOSITE)
-                    || (cur.mode == MODE_COMPOSITE && wantMode == MODE_PASSTHROUGH))) {
+            if (cur != null && cur.running && cur.mode != MODE_SNIFF && wantMode != MODE_SNIFF) {
                 cur.switchModeInPlace(wantMode);
                 Log.i(TAG, "switch mode in-place -> " + modeName(wantMode));
                 return;
@@ -385,7 +411,10 @@ public final class HudProxyVpnService extends VpnService {
     }
 
     private static String modeName(int m) {
-        return m == MODE_SNIFF ? "sniff" : (m == MODE_PASSTHROUGH ? "passthrough" : "composite");
+        if (m == MODE_SNIFF) return "sniff";
+        if (m == MODE_PASSTHROUGH) return "passthrough";
+        if (m == MODE_TAKEOVER) return "takeover";
+        return "composite";
     }
 
     private synchronized void switchModeInPlace(int newMode) {
@@ -521,9 +550,11 @@ public final class HudProxyVpnService extends VpnService {
                             + "Connection: Upgrade\r\nSec-WebSocket-Accept: " + wsAccept(key) + "\r\n\r\n";
                     out.write(resp.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
                     out.flush();
-                    Log.i(TAG, "native sink ws ok " + c.getRemoteSocketAddress());
+                    Log.i(TAG, "native sink ws ok " + c.getRemoteSocketAddress()
+                            + " mode=" + modeName(mode));
                 }
-                wsPongLoop(in, out, c);
+                if (mode == MODE_TAKEOVER) wsTakeoverLoop(in, out, c);
+                else wsPongLoop(in, out, c);
             }
         } catch (Throwable t) {
             if (running) Log.w(TAG, "bridge sink: " + t);
@@ -533,6 +564,80 @@ public final class HudProxyVpnService extends VpnService {
             sockets.remove(c);
             closeQuietly(c);
         }
+    }
+
+    /** Takeover mode: keep native WS#2 alive, parse its cmd=3 SR/map frames locally for HudTakeover. */
+    private void wsTakeoverLoop(InputStream in, OutputStream out, Socket c) {
+        byte[] skip = new byte[65536];
+        try {
+            while (running && !c.isClosed() && mode == MODE_TAKEOVER) {
+                int b0 = in.read();
+                if (b0 < 0) break;
+                int b1 = in.read();
+                if (b1 < 0) break;
+                int opcode = b0 & 0x0F;
+                boolean masked = (b1 & 0x80) != 0;
+                long len = b1 & 0x7F;
+                if (len == 126) {
+                    int h = in.read(), l = in.read();
+                    if (h < 0 || l < 0) break;
+                    len = ((h & 0xFF) << 8) | (l & 0xFF);
+                } else if (len == 127) {
+                    len = 0;
+                    for (int k = 0; k < 8; k++) {
+                        int v = in.read();
+                        if (v < 0) return;
+                        len = (len << 8) | (v & 0xFF);
+                    }
+                }
+                byte[] mask = null;
+                if (masked) {
+                    mask = new byte[4];
+                    wsReadFully(in, mask, 0, 4);
+                }
+                if (opcode == 8) break;
+                if (opcode == 9 && len <= 125) {
+                    byte[] p = new byte[(int) len];
+                    wsReadFully(in, p, 0, p.length);
+                    if (masked) for (int i = 0; i < p.length; i++) p[i] ^= mask[i & 3];
+                    byte[] pong = new byte[2 + p.length];
+                    pong[0] = (byte) 0x8A;
+                    pong[1] = (byte) p.length;
+                    System.arraycopy(p, 0, pong, 2, p.length);
+                    synchronized (out) {
+                        out.write(pong);
+                        out.flush();
+                    }
+                } else if (opcode == 2 && len >= 2 && len <= 2L * 1024 * 1024) {
+                    byte[] payload = new byte[(int) len];
+                    wsReadFully(in, payload, 0, payload.length);
+                    if (masked) for (int i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+                    if ((payload[0] & 0xFF) == 0x7F && (payload[1] & 0xFF) == 3
+                            && payload.length >= 6) {
+                        int w = (payload[2] & 0xFF) | ((payload[3] & 0xFF) << 8);
+                        int h = (payload[4] & 0xFF) | ((payload[5] & 0xFF) << 8);
+                        if (w > 0 && h > 0 && payload.length >= 6 + 2 * w * h) {
+                            lastTakeoverPayload = payload;
+                            lastTakeoverW = w;
+                            lastTakeoverH = h;
+                            NativeFrameListener l = nativeFrameListener;
+                            if (l != null) {
+                                try { l.onNativeFrame(payload, w, h); } catch (Throwable ignored) {}
+                            }
+                        }
+                    }
+                } else {
+                    long rem = len;
+                    while (rem > 0) {
+                        int n = in.read(skip, 0, (int) Math.min(skip.length, rem));
+                        if (n < 0) return;
+                        rem -= n;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        Log.i(TAG, "takeover native sink closed");
     }
 
     /** Minimal WS server loop: respond to PING with PONG, ignore all data (binary cmd=0/3, text, close). */

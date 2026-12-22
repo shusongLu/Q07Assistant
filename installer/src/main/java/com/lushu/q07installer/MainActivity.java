@@ -141,7 +141,7 @@ public final class MainActivity extends Activity {
         TextView title = label(getString(R.string.app_name), 20, INK, true);
         title.setPadding(dp(10), 0, 0, 0);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-        header.addView(label("v1.3", 13, SUB, false));
+        header.addView(label("v1.4", 13, SUB, false));
         add(root, header, 0);
 
         LinearLayout hero = group(false);
@@ -151,7 +151,7 @@ public final class MainActivity extends Activity {
         hero.setBackground(surface);
         hero.setPadding(dp(20), dp(18), dp(20), dp(17));
         hero.addView(label("Q07 车机助手", 22, Color.WHITE, true));
-        hero.addView(label("内置版本 v3.14   ·   通过手机热点安装", 13, 0xffbcf3e6, false));
+        hero.addView(label("内置版本 v3.15   ·   通过手机热点安装", 13, 0xffbcf3e6, false));
         android.widget.ImageView link = new android.widget.ImageView(this);
         link.setImageResource(R.drawable.install_link);
         hero.addView(link, -1, dp(84));

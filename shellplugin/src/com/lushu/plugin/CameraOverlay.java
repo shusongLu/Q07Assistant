@@ -691,6 +691,11 @@ public class CameraOverlay {
         return side(sideIdx).renderedFrames > 0;
     }
 
+    /** 该侧已渲染帧计数，用于抓帧时只在解码器出新帧后调用 getBitmap。 */
+    public long renderedFrames(int sideIdx) {
+        return side(sideIdx).renderedFrames;
+    }
+
     /** 取该侧 TextureView（须在主线程调用）。 */
     public TextureView textureOf(int sideIdx) {
         return side(sideIdx).texture;
