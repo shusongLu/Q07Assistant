@@ -16,7 +16,7 @@ public class FloatingPanel {
 
     /** carapp 的默认布局（2560×1600 屏）。 */
     public static final int DEF_X = 470, DEF_Y = 170;
-    static final int DEFAULT_ALPHA = 97;
+    static final int DEFAULT_ALPHA = 94;
 
     private final Context ctx;
     private final SharedPreferences sp;
@@ -32,12 +32,15 @@ public class FloatingPanel {
     private WindowManager auxWm;
 
     private int panelX, panelY;
-    private volatile StripOptions options;
-    private final float[] data = new float[StripOptions.Item.values().length];
+    private EnergyStrip preview;
 
+    void bindPreview(EnergyStrip view) {
+        preview = view;
+        refreshStyle();
+    }
 
-    boolean needs(StripOptions.Item item) {
-        return options.enabled(item);
+    boolean previewVisible() {
+        return preview != null && preview.isShown();
     }
 
     public FloatingPanel(Context ctx, SharedPreferences sp) {
@@ -48,16 +51,16 @@ public class FloatingPanel {
     }
 
     public void reloadLayout() {
-        options = new StripOptions(sp);
         panelX = sp.getInt("panelX", DEF_X);
         panelY = sp.getInt("panelY", DEF_Y);
         alpha = sp.getInt("alpha", DEFAULT_ALPHA) / 100f;
     }
 
     public void refreshStyle() {
-        options = new StripOptions(sp);
-        if (root != null) root.style(options, alpha, editMode);
-        if (auxRoot != null) auxRoot.style(options, alpha, false);
+        float scale = Math.min(140, Math.max(70, sp.getInt("panelScale", 100))) / 100f;
+        if (root != null) root.style(scale, alpha);
+        if (auxRoot != null) auxRoot.style(scale, alpha);
+        if (preview != null) preview.style(scale, alpha);
     }
 
     public void setEditMode(boolean on) {
@@ -185,24 +188,15 @@ public class FloatingPanel {
         auxWm = null;
     }
 
-    void extras(float energy, float temperature, float voltage, float current, float use) {
-        data[StripOptions.Item.ENERGY.ordinal()] = energy;
-        data[StripOptions.Item.TEMP.ordinal()] = temperature;
-        data[StripOptions.Item.VOLT.ordinal()] = voltage;
-        data[StripOptions.Item.CURRENT.ordinal()] = current;
-        data[StripOptions.Item.USE.ordinal()] = use;
-    }
-
-    public void update(float kw, int soc, int range, int rpm, boolean charging, boolean parked, boolean blocked) {
-        data[StripOptions.Item.POWER.ordinal()] = kw;
-        data[StripOptions.Item.SOC.ordinal()] = soc >= 0 && soc <= 100 ? soc : Float.NaN;
-        data[StripOptions.Item.RANGE.ordinal()] = range >= 0 && range <= 9999 ? range : Float.NaN;
-        data[StripOptions.Item.ENGINE.ordinal()] = rpm >= 0 && rpm <= 9999 ? rpm : Float.NaN;
+    void update(float kw, float energy, float temp, int soc, int rpm, boolean charging, boolean blocked) {
+        if (soc < 0 || soc > 100) soc = -1;
+        if (rpm < 0 || rpm > 9999) rpm = -1;
         if (root != null) {
             root.setVisibility(blocked && !editMode ? View.INVISIBLE : View.VISIBLE);
-            root.update(data, charging, parked);
+            root.update(kw, energy, temp, soc, rpm, charging);
         }
-        if (auxRoot != null) auxRoot.update(data, charging, parked);
+        if (auxRoot != null) auxRoot.update(kw, energy, temp, soc, rpm, charging);
+        if (previewVisible()) preview.update(kw, energy, temp, soc, rpm, charging);
     }
 
     public boolean isShown() { return added; }

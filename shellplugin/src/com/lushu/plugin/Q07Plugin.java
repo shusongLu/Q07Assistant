@@ -182,7 +182,7 @@ public class Q07Plugin implements Plugin {
 
     // ---------------- 数据 ----------------
     private volatile float speed;
-    private volatile long panelSocAt, panelRangeAt, panelPowerAt, panelRpmAt, panelChargeAt, panelGearAt;
+    private volatile long panelSocAt, panelPowerAt, panelChargeAt, panelGearAt;
     private volatile int gear, gearInvalid, powerShift, soc, range, odo;
     private volatile float packVolt;          // BCU[0] * 0.1 V
     private volatile float bcuCurrent;        // (10000 - BCU[1]) * 0.1 A，显示语义 正=充电，负=放电
@@ -190,7 +190,18 @@ public class Q07Plugin implements Plugin {
     private volatile int bcuRemainMin = -1;   // BCU[9] 预计放电时间（分钟）
     private volatile int bcuEnergyX10 = -1;   // BCU[4] 剩余可用能量（0.1 kWh）
     private volatile int vcuSts0 = -1, vcuSts21 = -1;
-    private volatile int busX10, rpm, rpmTarget;
+    private volatile int busX10;
+    private static final class EngineSample {
+        final int actual, target;
+        final long at;
+
+        EngineSample(int actual, int target, long at) {
+            this.actual = actual >= 0 && actual <= 9999 ? actual : -1;
+            this.target = target;
+            this.at = at;
+        }
+    }
+    private volatile EngineSample engineSample = new EngineSample(-1, -1, 0);
     private final int[] reev = new int[8];
     private volatile boolean charging;
     private volatile int turn;
@@ -394,12 +405,12 @@ public class Q07Plugin implements Plugin {
     private long lastKeepAt;
     private Switch panelVisibility, panelEdit;
 
-    // 仅在悬浮窗设置页和助手外显示，切到其他标签页时临时避让。
+    // 页内已有同款预览，只有编辑位置时才叠加真实窗口。
     private void syncPanelVisibility() {
         if (panel == null) return;
         boolean wanted = sp.getBoolean("panel", true);
         boolean allowed = Settings.canDrawOverlays(ctx);
-        boolean display = wanted && allowed && (!uiVisible || curTab == 2);
+        boolean display = wanted && allowed && (!uiVisible || (curTab == 2 && sp.getBoolean("edit", false)));
         if (display && !panel.isShown()) panel.show();
         if (!display && panel.isShown()) panel.hide();
         if (panelVisibility == null) return;
@@ -444,6 +455,8 @@ public class Q07Plugin implements Plugin {
         this.ctx = ctx;
         this.host = host;
         this.container = container;
+        // 运行中热重载时 Activity 已在前台，不一定再次收到 onResume。
+        uiVisible = host.activity() != null;
         this.sp = ctx.getSharedPreferences("q07plugin", Context.MODE_PRIVATE);
 
         try {
@@ -845,7 +858,7 @@ public class Q07Plugin implements Plugin {
         } catch (Throwable ignored) {
         }
 
-        if (sp.getBoolean("panel", true)) panel.show();
+        syncPanelVisibility();
         restoreAux();
         if (sp.getBoolean("boot", true) && screenOn) camera.preconnect(preconnectMask());
 
@@ -1950,7 +1963,7 @@ public class Q07Plugin implements Plugin {
             } catch (NumberFormatException ignored) {
                 to = Float.NaN;
             }
-            if (!Float.isFinite(shown) || !Float.isFinite(to) || shown == to
+            if ("发动机转速".equals(key) || !Float.isFinite(shown) || !Float.isFinite(to) || shown == to
                     || !view.isShown() || !android.animation.ValueAnimator.areAnimatorsEnabled()) {
                 shown = to;
                 updateMeter();
@@ -3247,7 +3260,8 @@ public class Q07Plugin implements Plugin {
     // ================================================================ 悬浮窗页
 
     // 仅调试包、无车辆服务时允许模拟，不改动首页或真实车辆字段。
-    private volatile float panelTemp = Float.NaN, panelUse = Float.NaN;
+    private static final String PANEL_TEMP_KEY = "vehicle.drive.averageTemperature";
+    private volatile float panelTemp = Float.NaN;
     private volatile long panelCaAt;
     private boolean simulatePanel;
     private long simulationStart;
@@ -3264,77 +3278,11 @@ public class Q07Plugin implements Plugin {
         int scene = sampleScene >= 0 ? sampleScene : (int) ((elapsed / 6000) % SAMPLE_SCENES.length);
         float kw = SAMPLE_POWER[scene];
         int level = SAMPLE_SOC[scene];
-        if (level < 0) {
-            panel.extras(Float.NaN, Float.NaN, Float.NaN, Float.NaN, Float.NaN);
-        } else {
-            float voltage = 350 + level * .25f;
-            panel.extras(level * .277f, 29 + Math.abs(kw) / 20, voltage, kw * 1000 / voltage, 16 + scene * .3f);
-        }
-        panel.update(kw, level, Math.round(level * 2.15f), SAMPLE_RPM[scene],
-                scene == 5 || scene == 6, scene == 7, false);
+        panel.update(kw, level < 0 ? Float.NaN : level * .277f, 29 + Math.abs(kw) / 20,
+                level, SAMPLE_RPM[scene], scene == 5 || scene == 6, false);
     }
 
-    private void stripRule(StripOptions options, StripOptions.Item item, Runnable refresh) {
-        android.app.Activity activity = host.activity();
-        if (activity == null || activity.isFinishing()) return;
-        int theme = darkNow ? android.R.style.Theme_Material_Dialog_Alert
-                : android.R.style.Theme_Material_Light_Dialog_Alert;
-        StripOptions.Rule[] rules = StripOptions.Rule.values();
-        String[] titles = new String[rules.length];
-        for (int i = 0; i < rules.length; i++) titles[i] = rules[i].title;
-        new android.app.AlertDialog.Builder(activity, theme)
-                .setTitle(item.label + " · 显示条件")
-                .setSingleChoiceItems(titles, options.rule(item).ordinal(), (dialog, index) -> {
-                    StripOptions.Rule rule = rules[index];
-                    dialog.dismiss();
-                    if (rule == StripOptions.Rule.LOW || rule == StripOptions.Rule.HIGH) {
-                        android.widget.EditText input = new android.widget.EditText(activity);
-                        input.setTextColor(cText);
-                        input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER
-                                | android.text.InputType.TYPE_NUMBER_FLAG_SIGNED);
-                        input.setText(String.valueOf(options.limit(item)));
-                        input.setSelectAllOnFocus(true);
-                        input.setPadding(dp(28), dp(12), dp(28), dp(12));
-                        android.app.AlertDialog edit = new android.app.AlertDialog.Builder(activity, theme)
-                                .setTitle(item.label + " · " + rule.title + "（" + item.unit + "）")
-                                .setView(input).setNegativeButton("取消", null)
-                                .setPositiveButton("保存", null).show();
-                        edit.getButton(-1).setOnClickListener(v -> {
-                            int value;
-                            try {
-                                value = Integer.parseInt(input.getText().toString().trim());
-                            } catch (NumberFormatException bad) {
-                                input.setError("请输入整数");
-                                return;
-                            }
-                            int min = item == StripOptions.Item.TEMP ? -50 :
-                                    item == StripOptions.Item.CURRENT || item == StripOptions.Item.POWER ? -9999 : 0;
-                            int max = item == StripOptions.Item.SOC || item == StripOptions.Item.TEMP ? 100 : 9999;
-                            if (value < min || value > max) {
-                                input.setError("请输入 " + min + " 至 " + max);
-                                return;
-                            }
-                            options.save(item, rule, value);
-                            edit.dismiss();
-                            refresh.run();
-                        });
-                    } else {
-                        if (rule == StripOptions.Rule.HIDDEN) {
-                            boolean other = false;
-                            for (StripOptions.Item candidate : options.order)
-                                if (candidate != item && options.enabled(candidate)) other = true;
-                            if (!other) {
-                                toast("请至少保留一个显示项");
-                                return;
-                            }
-                        }
-                        options.save(item, rule, options.limit(item));
-                        refresh.run();
-                    }
-                }).setNegativeButton("取消", null).show();
-    }
-
-    private void stripSlider(LinearLayout parent, StripOptions options, String key, String title,
+    private void stripSlider(LinearLayout parent, String key, String title,
                              int min, int max, int step, int initial, String unit) {
         LinearLayout row = hrow(parent);
         TextView label = tv(title + "  " + initial + unit, 14, cText, false);
@@ -3352,7 +3300,7 @@ public class Q07Plugin implements Plugin {
                     sp.edit().putInt("alpha", value).apply();
                     panel.setAlpha(value / 100f);
                 } else {
-                    options.setNumber(key, value);
+                    sp.edit().putInt(key, value).apply();
                     panel.refreshStyle();
                 }
             }
@@ -3360,126 +3308,6 @@ public class Q07Plugin implements Plugin {
             public void onStopTrackingTouch(android.widget.SeekBar bar) {}
         });
         addWide(row, slider, 1.35f);
-    }
-
-    private void stripToggle(LinearLayout row, StripOptions options, String key, String title, boolean on) {
-        Switch toggle = new Switch(ctx);
-        styleSwitch(toggle, title);
-        toggle.setChecked(on);
-        toggle.setOnCheckedChangeListener((b, checked) -> {
-            options.toggle(key, checked);
-            panel.refreshStyle();
-        });
-        addWide(row, toggle, 1);
-    }
-
-    private void stripControls(LinearLayout slots, LinearLayout list, LinearLayout settings) {
-        slots.removeAllViews();
-        list.removeAllViews();
-        settings.removeAllViews();
-        StripOptions options = new StripOptions(sp);
-        Runnable refresh = () -> {
-            panel.refreshStyle();
-            stripControls(slots, list, settings);
-        };
-        String[] names = {"常用", "极简", "电量续航"};
-        for (int n = 0; n < 3; n++) {
-            final int index = n;
-            Button slot = mkButton(names[n], sp.getInt("stripSlot", 0) == n);
-            slot.setOnClickListener(v -> {
-                sp.edit().putInt("stripSlot", index).apply();
-                refresh.run();
-            });
-            addWide(slots, slot, 1);
-        }
-        for (int i = 0; i < options.order.size(); i++) {
-            int index = i;
-            StripOptions.Item item = options.order.get(i);
-            LinearLayout row = hrow(list);
-            TextView name = tv(item.label, 14, options.enabled(item) ? cText : cSub, false);
-            addWide(row, name, 2.5f);
-            Button rule = mkButton(options.summary(item) + "  ▾", false);
-            rule.setTextSize(13 * SCALE);
-            rule.setPadding(0, 0, 0, 0);
-            rule.setOnClickListener(v -> stripRule(options, item, refresh));
-            addWide(row, rule, 2.7f);
-            for (int delta : new int[]{-1, 1}) {
-                Button move = mkButton(delta < 0 ? "↑" : "↓", false);
-                move.setPadding(0, 0, 0, 0);
-                move.setContentDescription((delta < 0 ? "上移" : "下移") + item.label);
-                move.setEnabled(index + delta >= 0 && index + delta < options.order.size());
-                move.setOnClickListener(v -> {
-                    options.move(index, index + delta);
-                    refresh.run();
-                });
-                addWide(row, move, .85f);
-            }
-        }
-        LinearLayout layout = hrow(settings);
-        Switch vertical = new Switch(ctx);
-        styleSwitch(vertical, "竖向排列");
-        vertical.setChecked(options.vertical);
-        vertical.setOnCheckedChangeListener((button, checked) -> {
-            options.toggle("vertical", checked);
-            panel.refreshStyle();
-        });
-        addWide(layout, vertical, 1);
-        stripToggle(layout, options, "separators", "分隔线", options.separators);
-        LinearLayout spacing = hrow(settings);
-        String[] densities = {"紧凑", "标准", "舒展"};
-        for (int i = 0; i < densities.length; i++) {
-            int selected = i;
-            Button density = mkButton(densities[i], options.density == i);
-            density.setOnClickListener(v -> {
-                options.setNumber("density", selected);
-                refresh.run();
-            });
-            addWide(spacing, density, 1);
-        }
-        LinearLayout skins = hrow(settings);
-        String[] styles = {"科幻", "极简", "透明"};
-        int active = options.transparent ? 2 : options.effects ? 0 : 1;
-        for (int i = 0; i < styles.length; i++) {
-            int index = i;
-            Button style = mkButton(styles[i], active == i);
-            style.setOnClickListener(v -> {
-                options.toggle("transparent", index == 2);
-                options.toggle("effects", index != 1);
-                refresh.run();
-            });
-            addWide(skins, style, 1);
-        }
-        LinearLayout backdrop = hrow(settings);
-        stripToggle(backdrop, options, "followNight", "夜间调暗", options.followNight);
-        stripSlider(settings, options, "stripScale", "面板缩放", 70, 160, 1, options.scale, "%");
-        stripSlider(settings, options, "alpha", "背景不透明度", 0, 100, 1, sp.getInt("alpha", FloatingPanel.DEFAULT_ALPHA), "%");
-        stripSlider(settings, options, "duration", "数字过渡", 100, 1000, 50, options.duration, " ms");
-        if (options.effects) {
-            LinearLayout light = hrow(settings);
-            stripToggle(light, options, "sweep", "功率流光", options.sweep);
-            stripToggle(light, options, "glow", "局部辉光", options.glow);
-            LinearLayout icons = hrow(settings);
-            stripToggle(icons, options, "meters", "增程器动态刻度", options.meters);
-            stripToggle(icons, options, "scan", "电池充电动画", options.scan);
-            stripToggle(backdrop, options, "transitions", "状态切换动画", options.transitions);
-            stripSlider(settings, options, "intensity", "辉光强度", 0, 100, 5, options.intensity, "%");
-            stripSlider(settings, options, "speed", "动效速度", 50, 150, 5, options.speed, "%");
-        }
-        LinearLayout toggles = hrow(settings);
-        stripToggle(toggles, options, "strip4", "功率条", options.bar);
-        stripToggle(toggles, options, "gradient", "渐变", options.gradient);
-        stripToggle(toggles, options, "peak", "峰值残影", options.peak);
-        stripSlider(settings, options, "output", "输出量程", 20, 400, 10, options.output, " kW");
-        stripSlider(settings, options, "input", "流入量程", 10, 200, 5, options.input, " kW");
-        stripSlider(settings, options, "thickness", "线条粗细", 2, 12, 1, options.thickness, " px");
-        note(settings, "蓝色输出向右或向上，绿色流入向左或向下。充电时显示电量进度。峰值保留约 1.2 秒。");
-    }
-
-    private LinearLayout stripColumn(LinearLayout parent) {
-        LinearLayout column = new LinearLayout(ctx);
-        column.setOrientation(LinearLayout.VERTICAL);
-        parent.addView(column, new LinearLayout.LayoutParams(-1, -2));
-        return column;
     }
 
     private void requestPanelPermission() {
@@ -3492,18 +3320,19 @@ public class Q07Plugin implements Plugin {
     }
 
     private void buildPanelPage(LinearLayout page) {
-        LinearLayout top = card("显示方案");
-        page.addView(top);
-        boolean narrow = pageWidth < dp(880);
-        LinearLayout actions = hrow(top);
-        actions.setPadding(0, dp(8), 0, 0);
-        LinearLayout slots = new LinearLayout(ctx);
-        addWide(actions, slots, 1);
-        LinearLayout switches = narrow ? hrow(top) : new LinearLayout(ctx);
-        if (!narrow) {
-            switches.setPadding(dp(24), 0, 0, 0);
-            addWide(actions, switches, 1);
-        }
+        LinearLayout display = card("能量悬浮窗");
+        LinearLayout settings = card("外观与位置");
+        pair(page, display, settings);
+        EnergyStrip preview = new EnergyStrip(ctx);
+        panel.bindPreview(preview);
+        LinearLayout.LayoutParams sample = new LinearLayout.LayoutParams(-2, -2);
+        sample.gravity = Gravity.CENTER_HORIZONTAL;
+        sample.setMargins(0, dp(20), 0, dp(12));
+        display.addView(preview, sample);
+        note(display, "实时功率   /   剩余可用能量   /   电池温度或发动机转速");
+        note(display, "← 绿色回收    ·    蓝色输出 →    ·    充电时显示电量进度");
+        LinearLayout switches = hrow(settings);
+        switches.setPadding(0, dp(8), 0, dp(8));
         switches.setGravity(Gravity.CENTER_VERTICAL);
         panelVisibility = new Switch(ctx);
         styleSwitch(panelVisibility, "显示悬浮窗");
@@ -3522,18 +3351,27 @@ public class Q07Plugin implements Plugin {
             if (on) simulationStart = android.os.SystemClock.elapsedRealtime();
             syncPanelVisibility();
             if (on && !Settings.canDrawOverlays(ctx)) requestPanelPermission();
-            else if (on && !panel.isShown()) toast("悬浮窗未能显示，请检查系统权限");
+            else if (on && panelEdit.isChecked() && !panel.isShown()) toast("悬浮窗未能显示，请检查系统权限");
         });
         panelEdit.setOnCheckedChangeListener((button, on) -> {
             if (syncingPanel) return;
             sp.edit().putBoolean("edit", on).apply();
             panel.setEditMode(on);
+            syncPanelVisibility();
         });
         syncPanelVisibility();
-        LinearLayout list = card("显示内容与条件");
-        LinearLayout settings = card("外观与功率条");
-        stripControls(slots, stripColumn(list), stripColumn(settings));
-        pair(page, list, settings);
+        stripSlider(settings, "panelScale", "窗口缩放", 70, 140, 5, sp.getInt("panelScale", 100), "%");
+        stripSlider(settings, "alpha", "背景不透明度", 0, 100, 1, sp.getInt("alpha", FloatingPanel.DEFAULT_ALPHA), "%");
+        settings.addView(ghost("恢复默认位置", v -> {
+            sp.edit().remove("panelX").remove("panelY").apply();
+            panel.hide();
+            panel.reloadLayout();
+            syncPanelVisibility();
+        }));
+        tvPanelStatus = tv("", 14, cSub, false);
+        display.addView(tvPanelStatus);
+        if (!Settings.canDrawOverlays(ctx))
+            display.addView(ghost("授权悬浮窗", v -> requestPanelPermission()));
         if ((ctx.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             Switch samples = new Switch(ctx);
             styleSwitch(samples, "模拟数据（仅未连接车辆时）");
@@ -3564,25 +3402,12 @@ public class Q07Plugin implements Plugin {
                 simulationStart = android.os.SystemClock.elapsedRealtime();
                 sp.edit().putBoolean("panelSamples", on).apply();
             });
-            settings.addView(samples);
-            settings.addView(sceneButton);
+            LinearLayout debug = card("开发调试");
+            page.addView(debug);
+            LinearLayout controls = hrow(debug);
+            addWide(controls, samples, 1);
+            addWide(controls, sceneButton, 1);
         }
-        LinearLayout detail = stripColumn(settings);
-        detail.setVisibility(View.GONE);
-        tvPanelStatus = tv("", 14, cSub, false);
-        detail.addView(tvPanelStatus);
-        detail.addView(ghost("授权悬浮窗", v -> requestPanelPermission()));
-        detail.addView(ghost("恢复悬浮窗位置", v -> {
-            sp.edit().remove("panelX").remove("panelY").apply();
-            panel.hide();
-            panel.reloadLayout();
-            syncPanelVisibility();
-        }));
-        settings.addView(ghost("运行状态与权限  ▾", v -> {
-            boolean expand = detail.getVisibility() != View.VISIBLE;
-            detail.setVisibility(expand ? View.VISIBLE : View.GONE);
-            ((Button) v).setText(expand ? "收起运行状态  ▴" : "运行状态与权限  ▾");
-        }));
     }
 
     // ================================================================ 摄像头页
@@ -6671,7 +6496,6 @@ public class Q07Plugin implements Plugin {
             powerShift = a[0];
         } else if (id == ID_RESI_MILG && a.length >= 1) {
             range = a[0];
-            panelRangeAt = mono;
         } else if (id == ID_TOTAL_MILG && a.length >= 1) {
             odo = a[0];
         } else if (id == ID_BCU_OPER && a.length > 9) {
@@ -6695,9 +6519,8 @@ public class Q07Plugin implements Plugin {
         } else if (id == ID_PDU_OPER && a.length > 15) {
             busX10 = a[8];   // [8]/[13] = 母线电压 ×0.1V（与 BCU[0] 一致）
         } else if (id == ID_ENG_THML && a.length > 8) {
-            rpm = a[8];
-            panelRpmAt = mono;
-            rpmTarget = a[4];
+            // ENG_THML[8] 为实际发动机转速；[4] 只用于目标转速。
+            engineSample = new EngineSample(a[8], a[4], mono);
         } else if (id == ID_REEV_OPER) {
             for (int i = 0; i < reev.length && i < a.length; i++) reev[i] = a[i];
         }
@@ -6982,8 +6805,7 @@ public class Q07Plugin implements Plugin {
         java.util.LinkedHashSet<String> keys = new java.util.LinkedHashSet<>();
         boolean stripActive = panel != null && (panel.isShown() || panel.isAuxShown());
         boolean base = uiVisible || stripActive;
-        if (stripActive && panel.needs(StripOptions.Item.TEMP)) keys.add(StripOptions.TEMP_KEY);
-        if (stripActive && panel.needs(StripOptions.Item.USE)) keys.add(StripOptions.USE_KEY);
+        if (stripActive || (uiVisible && curTab == 2)) keys.add(PANEL_TEMP_KEY);
         if (base) {
             keys.add("vehicle.drive.totalCurrent");
             keys.add("vehicle.drive.totalVoltage");
@@ -7023,7 +6845,7 @@ public class Q07Plugin implements Plugin {
             JSONArray arr = d == null ? null : d.optJSONArray("propertys");
             if (arr == null) return;
 
-            float temp = Float.NaN, use = Float.NaN;
+            float temp = Float.NaN;
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.optJSONObject(i);
                 if (o == null) continue;
@@ -7032,15 +6854,13 @@ public class Q07Plugin implements Plugin {
                 boolean ok = o.optInt("status", 1) == 0;
                 if (ok && k != null && !k.isEmpty()) {
                     caDrive.put(k, v);
-                    if (StripOptions.TEMP_KEY.equals(k)) temp = panelNumber(v, -50, 100);
-                    if (StripOptions.USE_KEY.equals(k)) use = panelNumber(v, 0, 200);
+                    if (PANEL_TEMP_KEY.equals(k)) temp = panelNumber(v, -50, 100);
                 }
                 if (detailSet != null && k != null && detailSet.contains(k)) {
                     apiVals.put(k, ok ? v : "—");
                 }
             }
             panelTemp = temp;
-            panelUse = use;
             panelCaAt = android.os.SystemClock.elapsedRealtime();
             if (!base) return;
             float cur = Float.NaN, volt = Float.NaN;
@@ -7315,8 +7135,12 @@ public class Q07Plugin implements Plugin {
         setVal("车速", String.format(Locale.US, "%.1f km/h", speed));
         setVal("电源", powerShiftName(powerShift));
         setVal("转向灯", turnName(turn));
-        setVal("发动机转速", rpm + " rpm");
-        setVal("目标转速", rpmTarget + " rpm");
+        EngineSample engine = engineSample;
+        long tick = android.os.SystemClock.elapsedRealtime();
+        boolean engineFresh = soaReady && fresh(tick, engine.at);
+        int engineRpm = engineFresh ? engine.actual : -1;
+        setVal("发动机转速", engineRpm >= 0 ? engineRpm + " rpm" : "—");
+        setVal("目标转速", engineFresh ? engine.target + " rpm" : "—");
         setVal("增程器", reev[0] + " / " + reev[1] + " / " + reev[2] + " / " + reev[6]);
         setVal("媒体", musicText);
         if (apiLevel == 2 && curTab == TAB_API && uiVisible) refreshApiValues();
@@ -7329,16 +7153,12 @@ public class Q07Plugin implements Plugin {
             if (!s.contentEquals(tvCamStatus.getText())) tvCamStatus.setText(s);
         }
         if (tvPanelStatus != null) {
-            boolean p = panel.isShown();
+            boolean p = sp.getBoolean("panel", true);
             boolean e = sp.getBoolean("edit", false);
             boolean ov;
             try { ov = Settings.canDrawOverlays(ctx); } catch (Throwable t) { ov = false; }
-            String s = "运行状态    " + (running ? "● 运行中" : "○ 已停止")
-                    + "\nSOA         " + (soaReady ? "● 就绪" : "○ 未就绪")
-                    + "\n数据面板    " + (p ? "● 显示中" : "○ 隐藏")
-                    + "\n悬浮窗权限  " + (ov ? "● 已授予" : "● 未授予（不授予面板不显示）")
-                    + "\n编辑模式    " + (e ? "● 开" : "○ 关")
-                    + "\n包名        " + ctx.getPackageName();
+            String s = !ov ? "未授权 · 仅显示页内预览" : !p ? "悬浮窗已关闭"
+                    : e ? "可拖动悬浮窗，关闭编辑后锁定位置" : "位置已锁定 · 离开助手后显示";
             if (!s.contentEquals(tvPanelStatus.getText())) tvPanelStatus.setText(s);
         }
         if (tvStatus != null) {
@@ -7351,25 +7171,22 @@ public class Q07Plugin implements Plugin {
             updateKeepState();
         }
 
-        if (panel.isShown() || panel.isAuxShown()) {
+        if (panel.isShown() || panel.isAuxShown() || panel.previewVisible()) {
             if (simulatePanel && !soaReady) {
                 renderPanelSample();
                 return;
             }
-            long tick = android.os.SystemClock.elapsedRealtime();
             boolean gearOk = gearInvalid == 0 && fresh(tick, panelGearAt);
             boolean plugged = gearOk && gear == 1 && caOk && fresh(tick, panelChargeAt)
-                    && caCurrent > 0.5f && caVoltage > 0 && rpm == 0 && fresh(tick, panelRpmAt);
+                    && caCurrent > 0.5f && caVoltage > 0 && engineRpm == 0;
             float kw = plugged ? caVoltage * caCurrent / 1000f
                     : fresh(tick, panelPowerAt) && packVolt > 0 ? bcuPowerW / 1000f : Float.NaN;
             boolean packOk = fresh(tick, panelPowerAt) && packVolt > 0;
             boolean caFresh = fresh(tick, panelCaAt);
-            panel.extras(packOk && bcuEnergyX10 >= 0 && bcuEnergyX10 < 1000 ? bcuEnergyX10 / 10f : Float.NaN,
-                    caFresh ? panelTemp : Float.NaN, packOk ? packVolt : Float.NaN,
-                    packOk ? bcuCurrent : Float.NaN, caFresh ? panelUse : Float.NaN);
-            panel.update(kw, fresh(tick, panelSocAt) ? soc : -1,
-                    fresh(tick, panelRangeAt) ? range : -1, fresh(tick, panelRpmAt) ? rpm : -1,
-                    plugged, gearOk && gear == 1, (gearOk && gear == 2) || (camera != null && camera.activeSide() != 0));
+            panel.update(kw, packOk && bcuEnergyX10 >= 0 && bcuEnergyX10 < 1000 ? bcuEnergyX10 / 10f : Float.NaN,
+                    caFresh ? panelTemp : Float.NaN, fresh(tick, panelSocAt) ? soc : -1,
+                    engineRpm, plugged,
+                    (gearOk && gear == 2) || (camera != null && camera.activeSide() != 0));
         }
     }
 
