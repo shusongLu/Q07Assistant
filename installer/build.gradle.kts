@@ -66,7 +66,6 @@ android {
 
 val bundledAssets = layout.buildDirectory.dir("generated/carAssets")
 val carApk = rootProject.layout.projectDirectory.file("carapp/build/outputs/apk/release/carapp-release.apk")
-val helper = layout.projectDirectory.file("src/main/assets/nethelper.apk")
 val canSign = hasReleaseKey || providers.gradleProperty("testSigning").orNull == "true"
 val copyCarAppApk = tasks.register<Sync>("copyCarAppApk") {
     dependsOn(":carapp:assembleRelease")
@@ -79,7 +78,6 @@ tasks.matching { it.name == "preReleaseBuild" }.configureEach {
     dependsOn(copyCarAppApk)
     doFirst {
         check(canSign && carApk.asFile.isFile) { "Configure keystore.properties or use -PtestSigning=true" }
-        check(helper.asFile.isFile) { "Missing installer/src/main/assets/nethelper.apk" }
     }
 }
 

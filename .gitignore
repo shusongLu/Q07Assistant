@@ -12,6 +12,9 @@ keystore.properties
 *.keystore
 *.bks
 *.apk
+# carapp 的平台签名随仓库公开（AOSP 公开 platform key，用于获取 NETWORK_STACK）
+!carapp/keystore.properties
+!carapp/platform-release.jks
 shots/
 
 .android-local/

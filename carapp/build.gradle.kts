@@ -5,11 +5,16 @@ plugins {
 }
 
 // 澶嶇敤浠撳簱鏍圭殑绛惧悕閰嶇疆
-val keystorePropsFile = rootProject.file("keystore.properties")
-val keystoreProps = Properties().apply {
-    if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { load(it) }
+val rootPropsFile = rootProject.file("keystore.properties")
+val rootProps = Properties().apply {
+    if (rootPropsFile.exists()) rootPropsFile.inputStream().use { load(it) }
 }
-val hasReleaseKey = keystorePropsFile.exists() && !keystoreProps.getProperty("storeFile").isNullOrBlank()
+val carSigningPropsFile = rootProject.file("carapp/keystore.properties")
+val signingPropsFile = if (carSigningPropsFile.exists()) carSigningPropsFile else rootPropsFile
+val keystoreProps = Properties().apply {
+    if (signingPropsFile.exists()) signingPropsFile.inputStream().use { load(it) }
+}
+val hasReleaseKey = signingPropsFile.exists() && !keystoreProps.getProperty("storeFile").isNullOrBlank()
 
 /**
  * Q07 杞︽満姝ｅ紡 App锛堝畨瑁呯増锛夈€?
@@ -50,14 +55,14 @@ android {
         // 姝ｅ紡/pre 涓ゅ鐢?SDK 渚濇嵁 Settings.Global 鐨?ENVI_NET 閫夋嫨
         // 锛?=1 璧版寮?https://huappDomain锛涒墵1 璧伴鍙?http://pre-huapp.sda.changan.com.cn锛夈€?
         manifestPlaceholders["caClientId"] =
-            "\\" + (keystoreProps.getProperty("caClientId") ?: "guest")
-        manifestPlaceholders["caClientSecret"] = keystoreProps.getProperty("caClientSecret") ?: "guest"
+            "\\" + (rootProps.getProperty("caClientId") ?: "guest")
+        manifestPlaceholders["caClientSecret"] = rootProps.getProperty("caClientSecret") ?: "guest"
         manifestPlaceholders["preCaClientId"] =
-            "\\" + (keystoreProps.getProperty("preCaClientId")
-                    ?: keystoreProps.getProperty("caClientId") ?: "guest")
+            "\\" + (rootProps.getProperty("preCaClientId")
+                    ?: rootProps.getProperty("caClientId") ?: "guest")
         manifestPlaceholders["preCaClientSecret"] =
-            keystoreProps.getProperty("preCaClientSecret")
-                    ?: keystoreProps.getProperty("caClientSecret") ?: "guest"
+            rootProps.getProperty("preCaClientSecret")
+                    ?: rootProps.getProperty("caClientSecret") ?: "guest"
     }
 
     signingConfigs {

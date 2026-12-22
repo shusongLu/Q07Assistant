@@ -362,6 +362,15 @@ public class Q07Plugin implements Plugin {
     private Switch swHudTakeover;
     private TextView tvHudTakeover;
     private volatile boolean syncingTakeoverSwitch;
+    private boolean hudTakeoverRetryPending;
+    private int hudTakeoverRetryCount;
+    private static final long HUD_TAKEOVER_MAX_RETRY = 8;
+    private final Runnable hudTakeoverRetryTask = () -> {
+        hudTakeoverRetryPending = false;
+        if (!sp.getBoolean("hud_takeover", false)) return;
+        if (!screenOn || HudTakeover.isRunning() || HudProxyVpnService.isSniffRunning()) return;
+        autoStartHudTakeoverIfNeeded();
+    };
     private TextView tvHudNav;
     private volatile boolean syncingSniffSwitch;
     private String hudStatusText = "未开始";
@@ -702,12 +711,16 @@ public class Q07Plugin implements Plugin {
                     if (action.endsWith(".HUD_TAKEOVER")) {
                         final boolean on = i.getIntExtra("on", 1) != 0;
                         ui.post(() -> {
-                            sp.edit().putBoolean("hud_takeover", on).apply();
+                            sp.edit().putBoolean("hud_takeover", on).commit();
                             syncingTakeoverSwitch = true;
                             if (swHudTakeover != null) swHudTakeover.setChecked(on);
                             syncingTakeoverSwitch = false;
-                            if (on) startHudTakeover();
-                            else stopHudTakeover();
+                            if (on) {
+                                hudTakeoverRetryCount = 0;
+                                startHudTakeover();
+                            } else {
+                                stopHudTakeover();
+                            }
                         });
                         return;
                     }
@@ -845,6 +858,11 @@ public class Q07Plugin implements Plugin {
                             camera.reloadLayout();
                             camera.preconnect(preconnectMask());
                         }
+                        if (sp.getBoolean("hud_takeover", false) && !HudTakeover.isRunning()
+                                && !hudTakeoverRetryPending) {
+                            hudTakeoverRetryCount = 0;
+                            ui.postDelayed(() -> autoStartHudTakeoverIfNeeded(), 1200L);
+                        }
                     }
                 }
             };
@@ -898,6 +916,11 @@ public class Q07Plugin implements Plugin {
         syncApiPolling();
         syncBackCatcher();
         syncSoaSubscriptions();
+        if (sp.getBoolean("hud_takeover", false) && !HudTakeover.isRunning()) {
+            cancelHudTakeoverRetry();
+            hudTakeoverRetryCount = 0;
+            ui.postDelayed(this::autoStartHudTakeoverIfNeeded, 800L);
+        }
     }
 
     @Override
@@ -3835,20 +3858,53 @@ public class Q07Plugin implements Plugin {
 
     private void autoStartHudTakeoverIfNeeded() {
         if (!sp.getBoolean("hud_takeover", false)) return;
-        if (HudTakeover.isRunning()) return;
+        if (HudTakeover.isRunning()) {
+            hudTakeoverRetryCount = 0;
+            return;
+        }
         if (HudProxyVpnService.isSniffRunning()) return;
+        if (!screenOn) return;
         if (android.net.VpnService.prepare(ctx) != null) {
             Log.w(TAG, "HUD takeover auto-start skipped: VPN consent missing");
             return;
         }
-        Log.i(TAG, "HUD takeover auto-start");
+        if (hudTakeoverRetryCount > 0) {
+            Log.i(TAG, "HUD takeover auto-start retry=" + hudTakeoverRetryCount);
+        } else {
+            Log.i(TAG, "HUD takeover auto-start");
+        }
         startHudTakeover();
     }
 
+    private void scheduleHudTakeoverRetry() {
+        if (!sp.getBoolean("hud_takeover", false)) return;
+        if (!screenOn || HudTakeover.isRunning() || HudProxyVpnService.isSniffRunning()) return;
+        if (hudTakeoverRetryPending) return;
+        if (hudTakeoverRetryCount >= HUD_TAKEOVER_MAX_RETRY) {
+            Log.w(TAG, "HUD takeover retry limit reached; wait for screen on/resume");
+            if (tvHudTakeover != null) {
+                tvHudTakeover.setText("状态：启动失败，亮屏或打开应用后重试");
+            }
+            return;
+        }
+        hudTakeoverRetryCount++;
+        long delay = 4000L + Math.min(6000L, hudTakeoverRetryCount * 1000L);
+        hudTakeoverRetryPending = true;
+        Log.i(TAG, "HUD takeover retry #" + hudTakeoverRetryCount + " in " + delay + "ms");
+        ui.postDelayed(hudTakeoverRetryTask, delay);
+    }
+
+    private void cancelHudTakeoverRetry() {
+        ui.removeCallbacks(hudTakeoverRetryTask);
+        hudTakeoverRetryPending = false;
+    }
+
     private void startHudTakeover() {
+        cancelHudTakeoverRetry();
         if (HudProxyVpnService.isSniffRunning()) {
             toast("请先关闭「原车画面」里的流劫持开关");
-            sp.edit().putBoolean("hud_takeover", false).apply();
+            sp.edit().putBoolean("hud_takeover", false).commit();
+            hudTakeoverRetryCount = 0;
             syncingTakeoverSwitch = true;
             if (swHudTakeover != null) swHudTakeover.setChecked(false);
             syncingTakeoverSwitch = false;
@@ -3868,13 +3924,29 @@ public class Q07Plugin implements Plugin {
         float bright = Math.max(0.5f, Math.min(3.0f, sp.getFloat("hud_bright", 1.5f)));
         if (tvHudTakeover != null) tvHudTakeover.setText("状态：启动中...");
         HudTakeover.start(ctx, camera, bright, s -> ui.post(() -> {
-            if (tvHudTakeover != null) tvHudTakeover.setText("状态：" + s);
+            if (s != null && s.startsWith("接管中")) {
+                hudTakeoverRetryCount = 0;
+                cancelHudTakeoverRetry();
+            }
             if (s != null && (s.startsWith("接管失败") || s.startsWith("握手失败")
                     || s.startsWith("接管中断"))) {
-                sp.edit().putBoolean("hud_takeover", false).apply();
-                stopHudTakeoverInternal(true);
-                toast(s);
+                if (sp.getBoolean("hud_takeover", false)) {
+                    // 开机时 VPN 桥接/helper 可能还没就绪：保留开关和偏好，稍后自动重试，
+                    // 不再因为一次短暂失败把用户保存的接管开关清掉。
+                    Log.w(TAG, "HUD takeover failed, will retry: " + s);
+                    stopHudTakeoverInternal(true);
+                    if (tvHudTakeover != null) {
+                        tvHudTakeover.setText("状态：" + s + "，稍后自动重试");
+                    }
+                    if (hudTakeoverRetryCount <= 1) toast(s + "，稍后自动重试");
+                    scheduleHudTakeoverRetry();
+                } else {
+                    stopHudTakeoverInternal(true);
+                    toast(s);
+                }
+                return;
             }
+            if (tvHudTakeover != null) tvHudTakeover.setText("状态：" + s);
         }));
         HudProxyVpnService.startTakeover(ctx);
         handleHudTurn();
@@ -3882,7 +3954,9 @@ public class Q07Plugin implements Plugin {
     }
 
     private void stopHudTakeover() {
-        sp.edit().putBoolean("hud_takeover", false).apply();
+        cancelHudTakeoverRetry();
+        hudTakeoverRetryCount = 0;
+        sp.edit().putBoolean("hud_takeover", false).commit();
         stopHudTakeoverInternal(true);
     }
 
@@ -3894,10 +3968,12 @@ public class Q07Plugin implements Plugin {
         syncSoaSubscriptions();
         hudAutoSide = 0;
         hudAutoOffAt = 0;
+        // 保留用户保存的“下次自动启动”意图：失败重试时开关保持打开，只有明确关闭才取消。
+        boolean savedOn = sp.getBoolean("hud_takeover", false);
         syncingTakeoverSwitch = true;
-        if (swHudTakeover != null) swHudTakeover.setChecked(false);
+        if (swHudTakeover != null) swHudTakeover.setChecked(savedOn);
         syncingTakeoverSwitch = false;
-        if (tvHudTakeover != null) tvHudTakeover.setText("状态：已关闭");
+        if (tvHudTakeover != null && !savedOn) tvHudTakeover.setText("状态：已关闭");
     }
 
     private void hudStatus(String s) {
@@ -4306,9 +4382,13 @@ public class Q07Plugin implements Plugin {
         swHudTakeover.setChecked(HudTakeover.isRunning() || takeoverSaved);
         swHudTakeover.setOnCheckedChangeListener((b, checked) -> {
             if (syncingTakeoverSwitch) return;
-            sp.edit().putBoolean("hud_takeover", checked).apply();
-            if (checked) startHudTakeover();
-            else stopHudTakeover();
+            sp.edit().putBoolean("hud_takeover", checked).commit();
+            if (checked) {
+                hudTakeoverRetryCount = 0;
+                startHudTakeover();
+            } else {
+                stopHudTakeover();
+            }
         });
         takeover.addView(swHudTakeover);
         tvHudTakeover = tv(HudTakeover.isRunning() ? "状态：接管中"
@@ -4342,7 +4422,9 @@ public class Q07Plugin implements Plugin {
             if (syncingSniffSwitch) return;
             if (checked) {
                 if (HudTakeover.isRunning()) {
-                    sp.edit().putBoolean("hud_takeover", false).apply();
+                    cancelHudTakeoverRetry();
+                    hudTakeoverRetryCount = 0;
+                    sp.edit().putBoolean("hud_takeover", false).commit();
                     stopHudTakeoverInternal(false);
                 }
                 try { HudTestPush.stop(); } catch (Throwable ignored) {}

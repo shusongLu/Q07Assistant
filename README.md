@@ -17,7 +17,7 @@ Q07 车机（长安启源 Q07 / SiEngine SE1000 / Android 11）上的车机助�
 
 到本仓库的 **Releases** 页面下载最新版本：
 
-- `Q07Installer-v1.4.apk`：手机端一键安装器（内置 carapp 与 HUD 桥接 helper）
+- `Q07Installer-v1.4.apk`：手机端一键安装器（内置平台签名 carapp，不需要额外 helper）
   1. 手机开热点，车机连接该热点；
   2. 确认车机已开启网络 ADB（端口 5555）；
   3. 打开安装器，点“一键搜索并安装 carapp”，首次按提示在车机上允许 ADB 调试；
@@ -52,9 +52,16 @@ Q07 车机（长安启源 Q07 / SiEngine SE1000 / Android 11）上的车机助�
 
 输出：`carapp/build/outputs/apk/release/carapp-release.apk`。
 
-### 签名与 CA 凭据（可选）
+### 签名与 CA 凭据
 
-复制 `keystore.properties.example` 为 `keystore.properties`（已被 `.gitignore` 忽略）并填写：
+**车机端 carapp 使用 AOSP 公开平台签名**，相关文件已随仓库提供：
+
+- `carapp/platform-release.jks`
+- `carapp/keystore.properties`
+
+平台签名用于获取系统 `NETWORK_STACK` 权限，由 carapp 直接调用 netd 设置 `eth0 accept_local`，因此 HUD 接管不再需要单独的 helper APK。请勿替换这套 carapp 签名，否则已安装用户无法覆盖升级；也确实因为它是公开平台 key，任何人都可能签出同包名的平台应用，仅适合本项目的自用/研究场景。
+
+**手机端安装器**和可选的 **CA SDK 凭据**仍从仓库根目录 `keystore.properties` 读取（该文件已被 `.gitignore` 忽略，不要提交个人发布密钥和 CA secret）：
 
 ```properties
 storeFile=path/to/your-release.jks
