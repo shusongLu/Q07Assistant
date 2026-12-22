@@ -17,15 +17,15 @@ Q07 车机（长安启源 Q07 / SiEngine SE1000 / Android 11）上的车机助�
 
 到本仓库的 **Releases** 页面下载最新版本：
 
-- `Q07Installer-v1.5.apk`：手机端一键安装器（内置平台签名 carapp，不需要额外 helper）
+- `Q07Installer-v1.6.apk`：手机端一键安装器（内置平台签名 carapp，不需要额外 helper）
   1. 手机开热点，车机连接该热点；
   2. 确认车机已开启网络 ADB（端口 5555）；
   3. 打开安装器，点“一键搜索并安装 carapp”，首次按提示在车机上允许 ADB 调试；
-  4. 安装完成后日志会显示车机已装版本，正常应为 `versionName=3.16`。
-- `Q07Assistant-v3.16.apk`：车机端 APK（v3.16，versionCode 45，内置音效编码 native 库），也可以用电脑执行：
+  4. 安装完成后日志会显示车机已装版本，正常应为 `versionName=3.17`。
+- `Q07Assistant-v3.17.apk`：车机端 APK（v3.17，versionCode 46，内置音效编码 native 库），也可以用电脑执行：
   ```bash
   adb connect <车机IP>:5555
-  adb install -r Q07Assistant-v3.16.apk
+  adb install -r Q07Assistant-v3.17.apk
   adb shell pm grant com.changan.acscenter android.permission.WRITE_SECURE_SETTINGS
   adb shell appops set com.changan.acscenter SYSTEM_ALERT_WINDOW allow
   ```
