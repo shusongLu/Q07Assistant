@@ -3438,25 +3438,26 @@ public class Q07Plugin implements Plugin {
     private boolean simulatePanel;
     private long simulationStart;
 
+    private int sampleScene = -1;
+    private static final String[] SAMPLE_SCENES = {"电池放电", "能量流入", "增程放电", "增程回充",
+            "低电量", "驻车充电", "接近满电", "静置", "离线"};
+    private static final float[] SAMPLE_POWER = {-86.4f, 36.8f, -24.3f, 18.6f, -12.8f, 62.8f, 5.2f, 0, Float.NaN};
+    private static final int[] SAMPLE_SOC = {78, 78, 37, 38, 7, 72, 98, 82, -1};
+    private static final int[] SAMPLE_RPM = {0, 0, 2150, 2450, 1870, 0, 0, 0, -1};
+
     private void renderPanelSample() {
         long elapsed = android.os.SystemClock.elapsedRealtime() - simulationStart;
-        int scene = (int) ((elapsed / 6000) % 8);
-        float t = (elapsed % 6000) / 6000f;
-        float wave = (float) Math.sin(Math.PI * t);
-        if (scene == 7) {
+        int scene = sampleScene >= 0 ? sampleScene : (int) ((elapsed / 6000) % SAMPLE_SCENES.length);
+        float kw = SAMPLE_POWER[scene];
+        int level = SAMPLE_SOC[scene];
+        if (level < 0) {
             panel.extras(Float.NaN, Float.NaN, Float.NaN, Float.NaN, Float.NaN);
-            panel.update(Float.NaN, -1, -1, -1, false, false);
-            return;
+        } else {
+            float voltage = 350 + level * .25f;
+            panel.extras(level * .277f, 29 + Math.abs(kw) / 20, voltage, kw * 1000 / voltage, 16 + scene * .3f);
         }
-        float[] powers = {-12.6f - 108 * wave, 5.1f + 38 * wave, -17 + 26 * wave,
-                -9 - 24 * wave, 59 + 7 * wave, 12 - 11 * t, 0};
-        int[] levels = {78, 77, 18, 7, 52 + (int)(4 * t), 97 + (int)(4 * t), 100};
-        int[] kms = {168, 165, 39, 15, 112 + (int)(8 * t), 209 + (int)(7 * t), 215};
-        int engine = scene == 2 ? 1850 + (int)(800 * wave) : scene == 3 ? 2450 : 0;
-        float voltage = 362 + 8 * wave;
-        panel.extras(levels[scene] * .277f, 29 + 4 * wave, voltage,
-                powers[scene] * 1000 / voltage, 16 + 2 * wave);
-        panel.update(powers[scene], levels[scene], kms[scene], engine, scene == 4 || scene == 5, false);
+        panel.update(kw, level, Math.round(level * 2.15f), SAMPLE_RPM[scene],
+                scene == 5 || scene == 6, scene == 7, false);
     }
 
     private void stripRule(StripOptions options, StripOptions.Item item, Runnable refresh) {
@@ -3621,16 +3622,39 @@ public class Q07Plugin implements Plugin {
             });
             addWide(spacing, density, 1);
         }
+        LinearLayout skins = hrow(settings);
+        String[] styles = {"科幻", "极简", "透明"};
+        int active = options.transparent ? 2 : options.effects ? 0 : 1;
+        for (int i = 0; i < styles.length; i++) {
+            int index = i;
+            Button style = mkButton(styles[i], active == i);
+            style.setOnClickListener(v -> {
+                options.toggle("transparent", index == 2);
+                options.toggle("effects", index != 1);
+                refresh.run();
+            });
+            addWide(skins, style, 1);
+        }
         LinearLayout backdrop = hrow(settings);
-        stripToggle(backdrop, options, "transparent", "透明背景", options.transparent);
         stripToggle(backdrop, options, "followNight", "夜间调暗", options.followNight);
         stripSlider(settings, options, "stripScale", "面板缩放", 70, 160, 1, options.scale, "%");
-        stripSlider(settings, options, "alpha", "背景不透明度", 0, 100, 1, sp.getInt("alpha", 75), "%");
+        stripSlider(settings, options, "alpha", "背景不透明度", 0, 100, 1, sp.getInt("alpha", FloatingPanel.DEFAULT_ALPHA), "%");
         stripSlider(settings, options, "duration", "数字过渡", 100, 1000, 50, options.duration, " ms");
+        if (options.effects) {
+            LinearLayout light = hrow(settings);
+            stripToggle(light, options, "sweep", "功率流光", options.sweep);
+            stripToggle(light, options, "glow", "局部辉光", options.glow);
+            LinearLayout icons = hrow(settings);
+            stripToggle(icons, options, "meters", "增程器动态刻度", options.meters);
+            stripToggle(icons, options, "scan", "电池充电动画", options.scan);
+            stripToggle(backdrop, options, "transitions", "状态切换动画", options.transitions);
+            stripSlider(settings, options, "intensity", "辉光强度", 0, 100, 5, options.intensity, "%");
+            stripSlider(settings, options, "speed", "动效速度", 50, 150, 5, options.speed, "%");
+        }
         LinearLayout toggles = hrow(settings);
         stripToggle(toggles, options, "strip4", "功率条", options.bar);
         stripToggle(toggles, options, "gradient", "渐变", options.gradient);
-        stripToggle(toggles, options, "peak", "峰值", options.peak);
+        stripToggle(toggles, options, "peak", "峰值残影", options.peak);
         stripSlider(settings, options, "output", "输出量程", 20, 400, 10, options.output, " kW");
         stripSlider(settings, options, "input", "流入量程", 10, 200, 5, options.input, " kW");
         stripSlider(settings, options, "thickness", "线条粗细", 2, 12, 1, options.thickness, " px");
@@ -3700,13 +3724,34 @@ public class Q07Plugin implements Plugin {
             Switch samples = new Switch(ctx);
             styleSwitch(samples, "模拟数据（仅未连接车辆时）");
             simulatePanel = sp.getBoolean("panelSamples", true);
+            if (simulationStart == 0) simulationStart = android.os.SystemClock.elapsedRealtime();
+            Button sceneButton = mkButton("模拟场景 · " + (sampleScene < 0 ? "自动轮播" : SAMPLE_SCENES[sampleScene]), false);
+            sceneButton.setEnabled(simulatePanel);
+            sceneButton.setOnClickListener(v -> {
+                android.app.Activity activity = host.activity();
+                if (activity == null || activity.isFinishing()) return;
+                int theme = darkNow ? android.R.style.Theme_Material_Dialog_Alert
+                        : android.R.style.Theme_Material_Light_Dialog_Alert;
+                String[] labels = new String[SAMPLE_SCENES.length + 1];
+                labels[0] = "自动轮播";
+                System.arraycopy(SAMPLE_SCENES, 0, labels, 1, SAMPLE_SCENES.length);
+                new android.app.AlertDialog.Builder(activity, theme).setTitle("模拟场景")
+                        .setSingleChoiceItems(labels, sampleScene + 1, (dialog, which) -> {
+                            dialog.dismiss();
+                            sampleScene = which - 1;
+                            simulationStart = android.os.SystemClock.elapsedRealtime();
+                            sceneButton.setText("模拟场景 · " + labels[which]);
+                        }).show();
+            });
             samples.setChecked(simulatePanel);
             samples.setOnCheckedChangeListener((button, on) -> {
                 simulatePanel = on;
+                sceneButton.setEnabled(on);
                 simulationStart = android.os.SystemClock.elapsedRealtime();
                 sp.edit().putBoolean("panelSamples", on).apply();
             });
             settings.addView(samples);
+            settings.addView(sceneButton);
         }
         LinearLayout detail = stripColumn(settings);
         detail.setVisibility(View.GONE);
@@ -7091,7 +7136,7 @@ public class Q07Plugin implements Plugin {
                     packOk ? bcuCurrent : Float.NaN, caFresh ? panelUse : Float.NaN);
             panel.update(kw, fresh(tick, panelSocAt) ? soc : -1,
                     fresh(tick, panelRangeAt) ? range : -1, fresh(tick, panelRpmAt) ? rpm : -1,
-                    plugged, (gearOk && gear == 2) || (camera != null && camera.activeSide() != 0));
+                    plugged, gearOk && gear == 1, (gearOk && gear == 2) || (camera != null && camera.activeSide() != 0));
         }
     }
 

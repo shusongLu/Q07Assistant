@@ -39,7 +39,8 @@ final class StripOptions {
     }
 
     final boolean bar, gradient, peak, vertical, separators, transparent, followNight;
-    final int density;
+    final boolean effects, sweep, meters, scan, transitions, glow;
+    final int density, intensity, speed;
     final int output, input, thickness, duration;
     private final Rule[] rules = new Rule[Item.values().length];
     private final int[] limits = new int[rules.length];
@@ -58,6 +59,14 @@ final class StripOptions {
         separators = sp.getBoolean(prefix + "separators", true);
         transparent = sp.getBoolean(prefix + "transparent", false);
         followNight = sp.getBoolean(prefix + "followNight", false);
+        effects = sp.getBoolean(prefix + "effects", true);
+        sweep = sp.getBoolean(prefix + "sweep", true);
+        meters = sp.getBoolean(prefix + "meters", true);
+        scan = sp.getBoolean(prefix + "scan", true);
+        transitions = sp.getBoolean(prefix + "transitions", true);
+        glow = sp.getBoolean(prefix + "glow", true);
+        intensity = number("intensity", 80);
+        speed = number("speed", 100);
         gradient = sp.getBoolean(prefix + "gradient", true);
         peak = sp.getBoolean(prefix + "peak", false);
         output = number("output", 200);

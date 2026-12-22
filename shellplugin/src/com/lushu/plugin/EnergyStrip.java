@@ -9,10 +9,15 @@ import android.view.animation.AnimationUtils;
 import com.lushu.plugin.StripOptions.Item;
 import static com.lushu.plugin.StripOptions.Item.*;
 
-/** 横向数据条。功率正值表示流入电池。 */
+/** 横竖共用的能量悬浮窗。功率正值表示流入电池。 */
 final class EnergyStrip extends View {
-    private static final int BLUE = 0xff65b9ff, GREEN = 0xff45dfad, CYAN = 0xff43d8da;
-    private static final int WHITE = 0xfff1f5fa, MUTED = 0xffa6b3c3, AMBER = 0xffffbb68;
+    private static final int BLUE = 0xff64c6ff, GREEN = 0xff45f2b3, CYAN = 0xff41f5ec;
+    private static final int WHITE = 0xfff1f7ff, MUTED = 0xffa6b6c9, AMBER = 0xffffb95d;
+    private static final int EV = 0xff62ebc2, RED = 0xffff796f;
+    private final StripEffects fx = new StripEffects();
+    private final android.graphics.Path clip = new android.graphics.Path();
+    private float clipWidth, clipHeight;
+    private boolean parked, offline, animate;
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Reading[] readings = new Reading[Item.values().length];
     private final Reading width = new Reading();
@@ -33,6 +38,7 @@ final class EnergyStrip extends View {
         float from, target = Float.NaN;
         long start;
         int duration;
+        boolean eased;
         int last = Integer.MIN_VALUE;
         String text = "—";
 
@@ -52,6 +58,7 @@ final class EnergyStrip extends View {
         float at(long now) {
             if (!moving(now)) return target;
             float t = Math.max(0, now - start) / (float) duration;
+            if (eased) t = 1 - (1 - t) * (1 - t) * (1 - t);
             return from + (target - from) * t;
         }
 
@@ -146,30 +153,49 @@ final class EnergyStrip extends View {
                 resolveSize(Math.round(contentHeight * scale), h));
     }
 
-    void update(float[] data, boolean plugged) {
+    void update(float[] data, boolean plugged, boolean inPark) {
         long now = AnimationUtils.currentAnimationTimeMillis();
-        boolean changed = charging != plugged;
+        boolean startedCharging = plugged && !charging;
+        boolean changed = charging != plugged || parked != inPark;
         charging = plugged;
+        parked = inPark;
+        boolean lost = !plugged;
+        for (float reading : data) lost &= !Float.isFinite(reading);
+        changed |= offline != lost;
+        offline = lost;
+        fx.update(now, data[POWER.ordinal()], data[ENGINE.ordinal()], data[SOC.ordinal()], plugged);
 
         for (int i = 0; i < readings.length; i++) {
             int ms = i == SOC.ordinal() || i == RANGE.ordinal() ? Math.max(650, options.duration) : options.duration;
-            changed |= readings[i].set(data[i], now, ms);
+            Reading r = readings[i];
+            r.eased = options.effects && options.transitions;
+            if (i == POWER.ordinal()) {
+                // 充电功率和行驶功率来自不同信号，切换时不沿用上一个负值。
+                if (Float.isFinite(data[i]) && (startedCharging || (r.eased && !Float.isFinite(r.target))))
+                    changed |= r.set(0, now, 0);
+                if (inPark && !plugged && data[ENGINE.ordinal()] == 0 && Math.abs(data[i]) < .05f)
+                    ms = 0;
+            }
+            changed |= r.set(data[i], now, ms);
         }
         layoutItems(false);
         if (changed) invalidate();
     }
 
     @Override protected void onDraw(Canvas c) {
+        long now = AnimationUtils.currentAnimationTimeMillis();
+        fx.begin(options, now);
+        animate = false;
         int saved = c.save();
-        drawPanel(c);
+        drawPanel(c, now);
         c.restoreToCount(saved);
+        if ((animate || fx.animating()) && isShown()) postInvalidateDelayed(33);
     }
 
-    private void drawPanel(Canvas c) {
-        long now = AnimationUtils.currentAnimationTimeMillis();
+    private void drawPanel(Canvas c, long now) {
         if (width.moving(now)) {
             requestLayout();
-            postInvalidateOnAnimation();
+            animate = true;
         }
         if (count == 0 && !editing) return;
         float height = contentHeight;
@@ -181,11 +207,23 @@ final class EnergyStrip extends View {
                 & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
                 == android.content.res.Configuration.UI_MODE_NIGHT_YES;
         if (night) c.saveLayerAlpha(0, 0, w, height, 215);
+        if (options.effects && !options.transparent) {
+            if (clipWidth != w || clipHeight != height) {
+                clipWidth = w;
+                clipHeight = height;
+                clip.rewind();
+                clip.addRoundRect(0, 0, w, height, 22, 22, android.graphics.Path.Direction.CW);
+                surface = null;
+            }
+            c.clipPath(clip);
+        }
         if (!options.transparent) {
             if (surface == null || surfaceHeight != height) {
                 surfaceHeight = height;
                 int alpha = background & 0xff000000;
-                surface = new android.graphics.LinearGradient(0, 0, 0, height,
+                surface = options.effects ? new android.graphics.LinearGradient(0, 0, w * .48f, height,
+                        alpha | 0x111d2d, alpha | 0x040b15, android.graphics.Shader.TileMode.CLAMP)
+                        : new android.graphics.LinearGradient(0, 0, 0, height,
                         alpha | 0x1b2532, alpha | 0x101722, android.graphics.Shader.TileMode.CLAMP);
             }
             p.setColor(WHITE);
@@ -201,15 +239,29 @@ final class EnergyStrip extends View {
         }
         float kw = readings[POWER.ordinal()].at(now);
         float soc = readings[SOC.ordinal()].at(now);
-        int flow = flowColor(charging ? CYAN : kw > 0 ? GREEN : kw < 0 ? BLUE : MUTED, now);
+        float rpm = readings[ENGINE.ordinal()].target;
+        boolean quiet = parked && !charging && rpm == 0 && Math.abs(readings[POWER.ordinal()].target) < .05f;
+        int tone = charging ? CYAN : kw >= .05f ? GREEN : kw <= -.05f ? BLUE : MUTED;
+        int flow = flowColor(tone, now);
+        float level = readings[SOC.ordinal()].target;
+        int battery = !Float.isFinite(level) ? MUTED : level < 10 ? RED : charging ? CYAN : level < 20 ? AMBER : WHITE;
         for (int i = 0; i < count; i++) {
             Item field = visible[i];
             Reading r = readings[field.ordinal()];
-            if (r.moving(now)) postInvalidateOnAnimation();
+            if (r.moving(now)) animate = true;
             float cell = options.vertical ? dataWidth : w / count;
             float x = options.vertical ? 0 : i * cell;
             c.save();
             if (options.vertical) c.translate(0, i * rowHeight);
+            if (options.effects && !options.transparent && !offline && options.glow && options.intensity > 0) {
+                boolean vertical = options.vertical;
+                if (field == POWER && tone != MUTED)
+                    fx.halo(c, vertical ? 0 : x + cell * .45f, vertical ? rowHeight / 2 : height, 122, tone, .28f);
+                if (field == ENGINE && rpm > 0)
+                    fx.motorHalo(c, vertical ? 0 : x + cell / 2, vertical ? rowHeight / 2 : 0, AMBER);
+                if (field == SOC)
+                    fx.batteryHalo(c, vertical ? 0 : x + cell, rowHeight / 2, battery);
+            }
             if (i > 0 && options.separators) {
                 float length = options.vertical ? dataWidth - 36 : 40;
                 if (divider == null || dividerLength != length || dividerVertical != options.vertical) {
@@ -237,15 +289,15 @@ final class EnergyStrip extends View {
             String unit = field.unit;
             int color = WHITE;
             if (field == POWER) color = flow;
-            if (field == SOC && soc < 20) color = soc < 10 ? 0xffff646b : AMBER;
+            if (field == SOC) color = battery;
             if (field == ENGINE) {
-                color = charging ? CYAN : value > 0 ? AMBER : value == 0 ? GREEN : MUTED;
-                if (charging || !(value > 0)) {
-                    text = charging ? "充电中" : value == 0 ? "EV" : "—";
+                color = charging ? CYAN : rpm > 0 ? AMBER : quiet || !Float.isFinite(rpm) ? MUTED : EV;
+                if (charging || !(rpm > 0)) {
+                    text = charging ? "充电中" : offline ? "离线" : quiet ? "静置" : rpm == 0 ? "EV" : "—";
                     unit = "";
                 }
             }
-            drawCell(c, field, text, unit, x, cell, color, soc);
+            drawCell(c, field, text, unit, x, cell, color, soc, value);
             c.restore();
         }
         if (!hasPower) return;
@@ -260,24 +312,34 @@ final class EnergyStrip extends View {
         barInset = options.vertical ? 14 : 24;
         float mid = barLength / 2;
         float y = 87, half = options.thickness / 2f;
+        if (!charging && !Float.isFinite(kw)) {
+            peakValue = 0;
+            p.setColor(0xff8999aa);
+            for (int i = -1; i <= 1; i++) {
+                float x = mid + i * 13;
+                c.drawRoundRect(x - 3, y - 1, x + 3, y + 1, 1, 1, p);
+            }
+            return;
+        }
         p.setColor(!charging && !(Math.abs(kw) > .05f) ? 0x1affffff : 0x35ffffff);
         c.drawRoundRect(barInset, y - half, barLength - barInset, y + half, half, half, p);
-        p.setColor(flow);
+        p.setColor(tone);
         if (charging) {
             peakValue = 0;
-            if (readings[SOC.ordinal()].moving(now)) postInvalidateOnAnimation();
-            if (soc > 0) drawBar(c, barInset, barInset + soc * (barLength - 2 * barInset) / 100, half, flow);
+            if (readings[SOC.ordinal()].moving(now)) animate = true;
+            float progress = options.effects ? fx.chargeProgress() : 1;
+            if (soc > 0) drawBar(c, barInset, barInset + soc * (barLength - 2 * barInset) / 100 * progress, half, tone);
         } else {
             float fraction = Math.max(-1, Math.min(1, -kw / (kw < 0 ? options.output : options.input)));
             float span = mid - barInset;
-            if (Float.isFinite(fraction)) drawBar(c, mid, mid + fraction * span, half, flow);
+            if (Math.abs(kw) >= .05f) drawBar(c, mid, mid + fraction * span, half, tone);
             if (options.peak && Float.isFinite(fraction)) {
                 if (now >= peakUntil || Math.abs(fraction) > Math.abs(peakValue)
                         || fraction * peakValue < 0) {
                     peakValue = fraction;
                     peakUntil = now + 1200;
                 }
-                if (Math.abs(peakValue - fraction) > .001f && now < peakUntil) postInvalidateOnAnimation();
+                if (Math.abs(peakValue - fraction) > .001f && now < peakUntil) animate = true;
                 if (Math.abs(peakValue) > .01f) {
                     float xPeak = mid + peakValue * span;
                     p.setColor(WHITE);
@@ -285,7 +347,7 @@ final class EnergyStrip extends View {
                 }
             }
             p.setColor(WHITE);
-            c.drawCircle(mid, y, 3, p);
+            c.drawCircle(mid, y, Math.max(3, half * 1.56f), p);
         }
     }
 
@@ -293,6 +355,10 @@ final class EnergyStrip extends View {
     private long colorStart;
 
     private int flowColor(int target, long now) {
+        if (target == MUTED || !options.transitions || !options.effects) {
+            startColor = endColor = target;
+            return target;
+        }
         float t = Math.min(1f, (now - colorStart) / 220f);
         int current = android.graphics.Color.rgb(
                 Math.round((startColor >> 16 & 255) * (1 - t) + (endColor >> 16 & 255) * t),
@@ -303,7 +369,7 @@ final class EnergyStrip extends View {
             endColor = target;
             colorStart = now;
         }
-        if (current != endColor) postInvalidateOnAnimation();
+        if (current != endColor) animate = true;
         return current;
     }
 
@@ -311,32 +377,34 @@ final class EnergyStrip extends View {
     private long peakUntil;
     private android.graphics.LinearGradient gradient;
     private int gradientColor;
-    private float gradientStart, gradientEnd;
-
     private void drawBar(Canvas c, float start, float end, float half, int color) {
-        if (Math.abs(start - end) < .1f) return;
+        float length = Math.abs(start - end);
+        if (length < .1f) return;
+        c.save();
+        c.translate(start, 87);
+        c.scale(end - start, 1);
         if (options.gradient) {
-            float edge = end < start ? barInset : barLength - barInset;
-            if (gradient == null || gradientColor != color || gradientStart != start || gradientEnd != edge) {
-                gradientStart = start;
-                gradientEnd = edge;
+            if (gradient == null || gradientColor != color) {
                 gradientColor = color;
-                gradient = new android.graphics.LinearGradient(start, 0, edge, 0,
-                        (color & 0xffffff) | 0x99_000000, color, android.graphics.Shader.TileMode.CLAMP);
+                gradient = new android.graphics.LinearGradient(0, 0, 1, 0,
+                        (color & 0xffffff) | 0x77000000, color, android.graphics.Shader.TileMode.CLAMP);
             }
             p.setShader(gradient);
         }
-        c.drawRoundRect(Math.min(start, end), 87 - half, Math.max(start, end), 87 + half, half, half, p);
+        c.drawRoundRect(0, -half, 1, half, half / length, half, p);
         p.setShader(null);
+        c.restore();
+        if (options.effects) fx.bar(c, start, end, half, color);
     }
 
     private void drawCell(Canvas c, Item field, String text, String unit, float left,
-                          float width, int color, float soc) {
+                          float width, int color, float soc, float value) {
         // 电池图标与百分比整体居中，个位数和满电时保持相同间距。
-        float icon = field == SOC ? (options.vertical ? 30 : 46) : field == ENGINE && unit.isEmpty() ? 24 : 0;
+        boolean bars = field == ENGINE && !unit.isEmpty() && options.effects && options.meters;
+        float icon = field == SOC ? (options.vertical ? 30 : 46) : bars ? 29 : "EV".equals(text) ? 21 : 0;
         p.setTextSize(20);
         float suffix = unit.isEmpty() ? 0 : p.measureText(unit) + 6;
-        float size = field == POWER ? 44 : charging && field == ENGINE ? 32 : 39;
+        float size = field == POWER ? 44 : bars ? 34 : field == ENGINE && icon == 0 && unit.isEmpty() ? 30 : 40;
         p.setTextSize(size);
         // 固定数值槽宽和单位起点，位数变化时小数点不会左右跳动。
         String sample;
@@ -353,7 +421,7 @@ final class EnergyStrip extends View {
         float reserve = 0;
         if (field != SOC && field != ENGINE && field != CURRENT && field != VOLT)
             reserve = p.measureText("8");
-        if ("—".equals(text)) {
+        if ("—".equals(text) || (field == POWER && "0.0".equals(text))) {
             number = p.measureText(text);
             reserve = 0;
         }
@@ -377,25 +445,33 @@ final class EnergyStrip extends View {
             c.drawRoundRect(x, -10, x + 30, 9, 4, 4, p);
             p.setStyle(Paint.Style.FILL);
             c.drawRect(x + 32, -4, x + 35, 3, p);
-            if (soc > 0) c.drawRect(x + 4, -6, x + 4 + soc * .22f, 5, p);
+            if (soc > 0) {
+                c.drawRoundRect(x + 4, -6, x + 4 + soc * .22f, 5, 1.5f, 1.5f, p);
+                if (options.effects) fx.batteryScan(c, x + 4, soc * .22f);
+            }
             c.restore();
-        } else if (icon > 0) c.drawCircle(x + 6, 0, 6, p);
+        } else if (icon > 0) {
+            if (options.effects) fx.motorIcon(c, x, value, color);
+            else c.drawCircle(x + 6, 0, 6, p);
+        }
         x += icon;
         float actual = p.measureText(text);
         if (actual > number) p.setTextScaleX(number / actual);
         float origin = x + Math.max(0, number - actual);
         if (text.startsWith("+") || text.startsWith("-")) {
-            float signWidth = p.measureText(text, 0, 1);
+            float digits = p.measureText(text, 1, text.length());
             p.setTextSize(size * .78f);
-            c.drawText(text.startsWith("+") ? "+" : "−", origin, 10, p);
+            String sign = text.startsWith("+") ? "+" : "−";
+            float digitX = x + number - digits;
+            c.drawText(sign, digitX - p.measureText(sign) - 4, 10, p);
             p.setTextSize(size);
-            c.drawText(text, 1, text.length(), origin + signWidth, 14, p);
+            c.drawText(text, 1, text.length(), digitX, 14, p);
         } else {
             c.drawText(text, origin, 14, p);
         }
         p.setTextScaleX(1);
         p.setTextSize(20);
-        p.setColor(MUTED);
+        p.setColor(offline ? MUTED : 0xffbccddf);
         c.drawText(unit, x + number + 6, 14, p);
         p.clearShadowLayer();
         c.restore();

@@ -16,6 +16,7 @@ public class FloatingPanel {
 
     /** carapp 的默认布局（2560×1600 屏）。 */
     public static final int DEF_X = 470, DEF_Y = 170;
+    static final int DEFAULT_ALPHA = 97;
 
     private final Context ctx;
     private final SharedPreferences sp;
@@ -50,7 +51,7 @@ public class FloatingPanel {
         options = new StripOptions(sp);
         panelX = sp.getInt("panelX", DEF_X);
         panelY = sp.getInt("panelY", DEF_Y);
-        alpha = sp.getInt("alpha", 75) / 100f;
+        alpha = sp.getInt("alpha", DEFAULT_ALPHA) / 100f;
     }
 
     public void refreshStyle() {
@@ -192,16 +193,16 @@ public class FloatingPanel {
         data[StripOptions.Item.USE.ordinal()] = use;
     }
 
-    public void update(float kw, int soc, int range, int rpm, boolean charging, boolean blocked) {
+    public void update(float kw, int soc, int range, int rpm, boolean charging, boolean parked, boolean blocked) {
         data[StripOptions.Item.POWER.ordinal()] = kw;
         data[StripOptions.Item.SOC.ordinal()] = soc >= 0 && soc <= 100 ? soc : Float.NaN;
         data[StripOptions.Item.RANGE.ordinal()] = range >= 0 && range <= 9999 ? range : Float.NaN;
         data[StripOptions.Item.ENGINE.ordinal()] = rpm >= 0 && rpm <= 9999 ? rpm : Float.NaN;
         if (root != null) {
             root.setVisibility(blocked && !editMode ? View.INVISIBLE : View.VISIBLE);
-            root.update(data, charging);
+            root.update(data, charging, parked);
         }
-        if (auxRoot != null) auxRoot.update(data, charging);
+        if (auxRoot != null) auxRoot.update(data, charging, parked);
     }
 
     public boolean isShown() { return added; }

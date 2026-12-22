@@ -74,122 +74,158 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private static final int INK = 0xff102f34, SUB = 0xff526c71, TEAL = 0xff007769;
+    private static final int PAGE = 0xfff1f6f6, LINE = 0xffdbe8e7;
+
+    private TextView label(String value, int size, int color, boolean bold) {
+        TextView v = new TextView(this);
+        v.setText(value);
+        v.setTextSize(size);
+        v.setTextColor(color);
+        if (bold) v.setTypeface(Typeface.DEFAULT_BOLD);
+        v.setLineSpacing(dp(2), 1);
+        return v;
+    }
+
+    private LinearLayout group(boolean horizontal) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(horizontal ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        if (horizontal) box.setGravity(Gravity.CENTER_VERTICAL);
+        return box;
+    }
+
+    private void add(LinearLayout parent, View child, int gap) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(gap);
+        parent.addView(child, lp);
+    }
+
+    private LinearLayout card(LinearLayout root) {
+        LinearLayout box = group(false);
+        box.setPadding(dp(18), dp(16), dp(18), dp(16));
+        box.setBackground(rounded(Color.WHITE, LINE, 1, 20));
+        add(root, box, 14);
+        return box;
+    }
+
+    private void step(LinearLayout parent, String number, String instruction) {
+        LinearLayout row = group(true);
+        TextView index = label(number, 12, TEAL, true);
+        index.setBackground(rounded(0xffdef6ee, 0, 0, 12));
+        index.setGravity(Gravity.CENTER);
+        row.addView(index, dp(24), dp(24));
+        TextView text = label(instruction, 14, INK, false);
+        text.setPadding(dp(11), 0, 0, 0);
+        row.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
+        add(parent, row, 12);
+    }
+
     private View buildUi() {
-        int pad = dp(18);
+        getWindow().setStatusBarColor(PAGE);
+        getWindow().setNavigationBarColor(0xff103938);
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(Color.rgb(244, 247, 251));
+        scroll.setBackgroundColor(PAGE);
+        LinearLayout root = group(false);
+        root.setFocusableInTouchMode(true);
+        root.setPadding(dp(16), dp(18), dp(16), dp(28));
+        android.widget.FrameLayout.LayoutParams frame = new android.widget.FrameLayout.LayoutParams(
+                Math.min(dp(540), getResources().getDisplayMetrics().widthPixels), -2, Gravity.CENTER_HORIZONTAL);
+        scroll.addView(root, frame);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(pad, dp(22), pad, dp(26));
+        LinearLayout header = group(true);
+        android.widget.ImageView icon = new android.widget.ImageView(this);
+        icon.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
+        header.addView(icon, dp(36), dp(36));
+        TextView title = label(getString(R.string.app_name), 20, INK, true);
+        title.setPadding(dp(10), 0, 0, 0);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        header.addView(label("v1.3", 13, SUB, false));
+        add(root, header, 0);
 
-        TextView title = new TextView(this);
-        title.setText("Q07 carapp 一键安装");
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(Color.rgb(17, 24, 39));
-        root.addView(title);
-
-        TextView sub = new TextView(this);
-        sub.setText("v1.3 · 内置 carapp v3.14 · 手机开热点 → 车机连上热点 → 点一下安装，无需电脑");
-        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        sub.setTextColor(Color.rgb(107, 114, 128));
-        sub.setPadding(0, dp(4), 0, dp(14));
-        root.addView(sub);
-
-        LinearLayout stepsCard = card();
-        TextView steps = new TextView(this);
-        steps.setText("1. 打开手机热点，让车机连接该热点。\n"
-                + "2. 确认车机已开启 ADB 网络调试（端口 5555）。\n"
-                + "3. 点下方按钮；首次连接请在车机屏幕上点“允许”/“始终允许”。\n"
-                + "   若车机没弹授权框或一闪而过，通常是车机网络 ADB 未真正开启。\n"
-                + "4. 等待自动推送安装；装好后会自动授予必要权限并打开 carapp。");
-        steps.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        steps.setTextColor(Color.rgb(55, 65, 81));
-        steps.setLineSpacing(dp(2), 1f);
-        stepsCard.addView(steps);
-        root.addView(stepsCard);
-
-        ipInput = new EditText(this);
-        ipInput.setSingleLine(true);
-        ipInput.setHint("车机 IP（留空自动扫描，如 192.168.43.100）");
-        ipInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        ipInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        ipInput.setTextColor(Color.rgb(17, 24, 39));
-        ipInput.setHintTextColor(Color.rgb(156, 163, 175));
-        ipInput.setPadding(dp(14), dp(11), dp(14), dp(11));
-        ipInput.setBackground(rounded(Color.WHITE, Color.rgb(209, 213, 219), 1, 12));
-        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        ilp.topMargin = dp(12);
-        root.addView(ipInput, ilp);
-
-        installBtn = new Button(this);
-        installBtn.setText("一键搜索并安装 carapp");
-        installBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        installBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        installBtn.setAllCaps(false);
-        installBtn.setTextColor(Color.WHITE);
-        installBtn.setBackground(rounded(Color.rgb(25, 118, 210), Color.rgb(25, 118, 210), 0, 14));
-        installBtn.setOnClickListener(v -> startInstall());
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(54));
-        blp.topMargin = dp(12);
-        root.addView(installBtn, blp);
-
+        LinearLayout hero = group(false);
+        GradientDrawable surface = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xff092d39, 0xff07544f, 0xff087267});
+        surface.setCornerRadius(dp(22));
+        hero.setBackground(surface);
+        hero.setPadding(dp(20), dp(18), dp(20), dp(17));
+        hero.addView(label("Q07 车机助手", 22, Color.WHITE, true));
+        hero.addView(label("内置版本 v3.14   ·   通过手机热点安装", 13, 0xffbcf3e6, false));
+        android.widget.ImageView link = new android.widget.ImageView(this);
+        link.setImageResource(R.drawable.install_link);
+        hero.addView(link, -1, dp(84));
+        statusView = label("等待开始", 14, Color.WHITE, true);
+        statusView.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        add(hero, statusView, 0);
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
         progressBar.setProgress(0);
-        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        plp.topMargin = dp(10);
-        root.addView(progressBar, plp);
+        progressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(0xff63f8c4));
+        progressBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0x48ffffff));
+        add(hero, progressBar, 4);
+        add(root, hero, 16);
 
-        statusView = new TextView(this);
-        statusView.setText("等待开始");
-        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        statusView.setTypeface(Typeface.DEFAULT_BOLD);
-        statusView.setTextColor(Color.rgb(31, 41, 55));
-        statusView.setPadding(0, dp(8), 0, dp(8));
-        root.addView(statusView);
+        LinearLayout setup = card(root);
+        setup.addView(label("连接准备", 17, INK, true));
+        step(setup, "1", "开启手机热点，让车机连接该热点。");
+        step(setup, "2", "在车机上开启 ADB 网络调试，端口 5555。");
+        step(setup, "3", "首次连接时，在车机屏幕上确认允许调试。");
+        View line = new View(this);
+        line.setBackgroundColor(LINE);
+        LinearLayout.LayoutParams rule = new LinearLayout.LayoutParams(-1, dp(1));
+        rule.setMargins(0, dp(16), 0, dp(14));
+        setup.addView(line, rule);
+        setup.addView(label("车机 IP 地址（选填）", 14, INK, true));
+        ipInput = new EditText(this);
+        ipInput.setSingleLine(true);
+        ipInput.setHint("留空自动搜索，或输入车机 IP");
+        ipInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        ipInput.setTextSize(14);
+        ipInput.setTextColor(INK);
+        ipInput.setHintTextColor(0xff61797d);
+        ipInput.setPadding(dp(13), dp(12), dp(13), dp(12));
+        ipInput.setMinHeight(dp(48));
+        android.graphics.drawable.StateListDrawable field = new android.graphics.drawable.StateListDrawable();
+        field.addState(new int[]{android.R.attr.state_focused}, rounded(Color.WHITE, TEAL, 2, 12));
+        field.addState(new int[]{}, rounded(PAGE, LINE, 1, 12));
+        ipInput.setBackground(field);
+        add(setup, ipInput, 8);
 
-        LinearLayout logCard = card();
-        TextView logTitle = new TextView(this);
-        logTitle.setText("运行日志");
-        logTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        logTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        logTitle.setTextColor(Color.rgb(107, 114, 128));
-        logCard.addView(logTitle);
+        installBtn = new Button(this);
+        installBtn.setText("搜索并安装车机助手");
+        installBtn.setTextSize(16);
+        installBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        installBtn.setAllCaps(false);
+        installBtn.setMinHeight(dp(52));
+        installBtn.setTextColor(Color.WHITE);
+        installBtn.setBackground(new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x35ffffff), rounded(TEAL, 0, 0, 14), null));
+        installBtn.setOnClickListener(v -> startInstall());
+        add(setup, installBtn, 12);
+        add(setup, label("安装后将自动授予所需权限并打开车机助手。", 12, SUB, false), 10);
 
-        ScrollView logScroll = new ScrollView(this);
-        logView = new TextView(this);
-        logView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        LinearLayout logs = card(root);
+        TextView toggle = label("运行日志    ＋", 15, INK, true);
+        toggle.setMinHeight(dp(44));
+        toggle.setGravity(Gravity.CENTER_VERTICAL);
+        logs.setPadding(dp(18), dp(4), dp(18), dp(4));
+        add(logs, toggle, 0);
+        LinearLayout details = group(false);
+        logView = label("", 12, SUB, false);
         logView.setTypeface(Typeface.MONOSPACE);
-        logView.setTextColor(Color.rgb(75, 85, 99));
-        logView.setLineSpacing(dp(1), 1f);
-        logScroll.addView(logView);
-        LinearLayout.LayoutParams lslp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(170));
-        lslp.topMargin = dp(6);
-        logCard.addView(logScroll, lslp);
-        root.addView(logCard);
-
-        scroll.addView(root);
+        logView.setTextIsSelectable(true);
+        add(details, logView, 4);
+        add(details, label("若授权提示未出现或一闪而过，请确认车机已开启网络 ADB。", 12, SUB, false), 12);
+        details.setPadding(0, 0, 0, dp(12));
+        add(logs, details, 0);
+        details.setVisibility(View.GONE);
+        toggle.setOnClickListener(v -> {
+            boolean expand = details.getVisibility() != View.VISIBLE;
+            details.setVisibility(expand ? View.VISIBLE : View.GONE);
+            toggle.setText(expand ? "运行日志    −" : "运行日志    ＋");
+        });
         return scroll;
-    }
-
-    private LinearLayout card() {
-        LinearLayout c = new LinearLayout(this);
-        c.setOrientation(LinearLayout.VERTICAL);
-        c.setPadding(dp(16), dp(14), dp(16), dp(14));
-        c.setBackground(rounded(Color.WHITE, Color.rgb(229, 231, 235), 1, 16));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(10);
-        c.setLayoutParams(lp);
-        // 让 root.addView 保留 margin
-        return c;
     }
 
     private GradientDrawable rounded(int fill, int stroke, int strokeDp, int radiusDp) {
