@@ -16,6 +16,7 @@ import android.util.Log;
 
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
@@ -585,40 +586,60 @@ public final class HudProxyVpnService extends VpnService {
         }
     }
 
+    private static void xorMask(byte[] data, int len, byte[] mask) {
+        int mask32 = (mask[0] & 0xFF) | ((mask[1] & 0xFF) << 8)
+                | ((mask[2] & 0xFF) << 16) | ((mask[3] & 0xFF) << 24);
+        int i = 0;
+        for (; i + 4 <= len; i += 4) {
+            int v = (data[i] & 0xFF)
+                    | ((data[i + 1] & 0xFF) << 8)
+                    | ((data[i + 2] & 0xFF) << 16)
+                    | ((data[i + 3] & 0xFF) << 24);
+            v ^= mask32;
+            data[i] = (byte) v;
+            data[i + 1] = (byte) (v >>> 8);
+            data[i + 2] = (byte) (v >>> 16);
+            data[i + 3] = (byte) (v >>> 24);
+        }
+        for (; i < len; i++) data[i] ^= mask[i & 3];
+    }
+
     /** Takeover mode: keep native WS#2 alive, parse its cmd=3 SR/map frames locally for HudTakeover. */
     private void wsTakeoverLoop(InputStream in, OutputStream out, Socket c) {
+        InputStream bin = in instanceof BufferedInputStream ? in : new BufferedInputStream(in, 8192);
         byte[] skip = new byte[65536];
+        final byte[] mask = new byte[4];
+        // 原车 SR/地图帧约 20fps，每帧几十~几百 KB；循环复用 3 个缓冲，
+        // 避免原来每帧 new byte[] 造成的持续 GC 抖动（HudTakeover 异步读的是上上帧）。
+        final byte[][] ring = new byte[3][];
+        int ringIdx = 0;
         try {
             while (running && !c.isClosed() && mode == MODE_TAKEOVER) {
-                int b0 = in.read();
+                int b0 = bin.read();
                 if (b0 < 0) break;
-                int b1 = in.read();
+                int b1 = bin.read();
                 if (b1 < 0) break;
                 int opcode = b0 & 0x0F;
                 boolean masked = (b1 & 0x80) != 0;
                 long len = b1 & 0x7F;
                 if (len == 126) {
-                    int h = in.read(), l = in.read();
+                    int h = bin.read(), l = bin.read();
                     if (h < 0 || l < 0) break;
                     len = ((h & 0xFF) << 8) | (l & 0xFF);
                 } else if (len == 127) {
                     len = 0;
                     for (int k = 0; k < 8; k++) {
-                        int v = in.read();
+                        int v = bin.read();
                         if (v < 0) return;
                         len = (len << 8) | (v & 0xFF);
                     }
                 }
-                byte[] mask = null;
-                if (masked) {
-                    mask = new byte[4];
-                    wsReadFully(in, mask, 0, 4);
-                }
+                if (masked) wsReadFully(bin, mask, 0, 4);
                 if (opcode == 8) break;
                 if (opcode == 9 && len <= 125) {
                     byte[] p = new byte[(int) len];
-                    wsReadFully(in, p, 0, p.length);
-                    if (masked) for (int i = 0; i < p.length; i++) p[i] ^= mask[i & 3];
+                    wsReadFully(bin, p, 0, p.length);
+                    if (masked) xorMask(p, p.length, mask);
                     byte[] pong = new byte[2 + p.length];
                     pong[0] = (byte) 0x8A;
                     pong[1] = (byte) p.length;
@@ -628,9 +649,15 @@ public final class HudProxyVpnService extends VpnService {
                         out.flush();
                     }
                 } else if (opcode == 2 && len >= 2 && len <= 2L * 1024 * 1024) {
-                    byte[] payload = new byte[(int) len];
-                    wsReadFully(in, payload, 0, payload.length);
-                    if (masked) for (int i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+                    int need = (int) len;
+                    byte[] payload = ring[ringIdx];
+                    if (payload == null || payload.length != need) {
+                        payload = new byte[need];
+                        ring[ringIdx] = payload;
+                    }
+                    ringIdx = (ringIdx + 1) % ring.length;
+                    wsReadFully(bin, payload, 0, need);
+                    if (masked) xorMask(payload, need, mask);
                     if ((payload[0] & 0xFF) == 0x7F && (payload[1] & 0xFF) == 3
                             && payload.length >= 6) {
                         int w = (payload[2] & 0xFF) | ((payload[3] & 0xFF) << 8);
@@ -648,7 +675,7 @@ public final class HudProxyVpnService extends VpnService {
                 } else {
                     long rem = len;
                     while (rem > 0) {
-                        int n = in.read(skip, 0, (int) Math.min(skip.length, rem));
+                        int n = bin.read(skip, 0, (int) Math.min(skip.length, rem));
                         if (n < 0) return;
                         rem -= n;
                     }
@@ -661,37 +688,35 @@ public final class HudProxyVpnService extends VpnService {
 
     /** Minimal WS server loop: respond to PING with PONG, ignore all data (binary cmd=0/3, text, close). */
     private void wsPongLoop(InputStream in, OutputStream out, Socket c) {
+        InputStream bin = in instanceof BufferedInputStream ? in : new BufferedInputStream(in, 4096);
         byte[] skip = new byte[8192];
+        final byte[] mask = new byte[4];
         try {
             while (running && !c.isClosed()) {
-                int b0 = in.read();
+                int b0 = bin.read();
                 if (b0 < 0) break;
-                int b1 = in.read();
+                int b1 = bin.read();
                 if (b1 < 0) break;
                 int opcode = b0 & 0x0F;
                 boolean masked = (b1 & 0x80) != 0;
                 long len = b1 & 0x7F;
                 if (len == 126) {
-                    int h = in.read(), l = in.read();
+                    int h = bin.read(), l = bin.read();
                     if (h < 0 || l < 0) break;
                     len = ((h & 0xFF) << 8) | (l & 0xFF);
                 } else if (len == 127) {
                     len = 0;
                     for (int k = 0; k < 8; k++) {
-                        int v = in.read();
+                        int v = bin.read();
                         if (v < 0) return;
                         len = (len << 8) | (v & 0xFF);
                     }
                 }
-                byte[] mask = null;
-                if (masked) {
-                    mask = new byte[4];
-                    wsReadFully(in, mask, 0, 4);
-                }
+                if (masked) wsReadFully(bin, mask, 0, 4);
                 if (opcode == 9 && len <= 125) {
                     byte[] p = new byte[(int) len];
-                    wsReadFully(in, p, 0, (int) len);
-                    if (masked) for (int i = 0; i < p.length; i++) p[i] ^= mask[i & 3];
+                    wsReadFully(bin, p, 0, (int) len);
+                    if (masked) xorMask(p, p.length, mask);
                     byte[] pong = new byte[2 + p.length];
                     pong[0] = (byte) 0x8A;
                     pong[1] = (byte) p.length;
@@ -705,7 +730,7 @@ public final class HudProxyVpnService extends VpnService {
                 } else {
                     long rem = len;
                     while (rem > 0) {
-                        int n = in.read(skip, 0, (int) Math.min(skip.length, rem));
+                        int n = bin.read(skip, 0, (int) Math.min(skip.length, rem));
                         if (n < 0) return;
                         rem -= n;
                     }

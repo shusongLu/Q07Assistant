@@ -41,8 +41,18 @@ final class StripEffects {
     }
 
     boolean bar(Canvas c, long now, float fraction, boolean charging, boolean full, int color) {
-        float start = charging ? 24 : 215;
-        float length = fraction * (charging ? 382 : 191);
+        return bar(c, now, fraction, charging, full, color, 215, 191, 191);
+    }
+
+    /**
+     * 零点可在轨道内偏移的条形：非充电时零点在 center，左右按 leftLen/rightLen 映射各自量程。
+     * 充电仍然从轨道左端按电量百分比铺满整条。
+     */
+    boolean bar(Canvas c, long now, float fraction, boolean charging, boolean full, int color,
+                float center, float leftLen, float rightLen) {
+        float start = charging ? 24 : center;
+        float length = charging ? fraction * 382f
+                : (fraction >= 0 ? fraction * rightLen : fraction * leftLen);
         float end = start + length;
         float strength = Math.abs(fraction);
         float dt = Math.min(100, now - lastFrame);
@@ -109,9 +119,9 @@ final class StripEffects {
         }
         float flash = Math.max(0, 1 - (now - crossing) / 240f);
         if (!charging) {
-            halo(c, 215, 87, 22, Color.WHITE, .23f + flash * .55f);
+            halo(c, center, 87, 22, Color.WHITE, .23f + flash * .55f);
             p.setColor(light ? 0xff183450 : Color.WHITE);
-            c.drawCircle(215, 87, 3.9f + flash, p);
+            c.drawCircle(center, 87, 3.9f + flash, p);
         }
         return moving || ghost || flash > 0;
     }

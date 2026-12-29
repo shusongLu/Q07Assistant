@@ -14,4 +14,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "Q07Assistant"
-include(":carapp", ":installer")
+include(":carapp", ":installer", ":bletest")

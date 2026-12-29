@@ -8,14 +8,23 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 
-/** HUD 753×254 画面元素位置编辑器：拖动功率仪表与转向角标，坐标实时保存。 */
+/** HUD 753×254 画面元素位置编辑器：拖动仪表与角标，轻点功率仪表切换样式。 */
 final class HudLayoutEditor extends View {
     private static final int HIT_SLOP = 14;
+
+    interface PowerTapListener {
+        void onPowerTap();
+    }
 
     private int powerX, powerY, badgeX, badgeY;
     private int dragMode; // 1=power, 2=badge
     private float dragOffX, dragOffY;
+    private float downX, downY;
+    private boolean dragMoved;
+    private final int touchSlop;
+    private PowerTapListener powerTapListener;
     private final int[] tmp = new int[4];
     private final float density;
     private float scale = 1f, ox, oy;
@@ -32,7 +41,12 @@ final class HudLayoutEditor extends View {
         stroke.setStyle(Paint.Style.STROKE);
         text.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         text.setTextAlign(Paint.Align.CENTER);
+        touchSlop = ViewConfiguration.get(ctx).getScaledTouchSlop();
         load();
+    }
+
+    void setPowerTapListener(PowerTapListener l) {
+        powerTapListener = l;
     }
 
     void load() {
@@ -132,6 +146,9 @@ final class HudLayoutEditor extends View {
         float my = (e.getY() - oy) / scale;
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                dragMoved = false;
+                downX = e.getX();
+                downY = e.getY();
                 if (inside(badgeX, badgeY, HudTakeover.BADGE_W, HudTakeover.BADGE_H, mx, my)) {
                     dragMode = 2;
                     dragOffX = mx - badgeX;
@@ -149,6 +166,11 @@ final class HudLayoutEditor extends View {
                 return false;
             case MotionEvent.ACTION_MOVE:
                 if (dragMode == 1) {
+                    if (!dragMoved) {
+                        float dx = e.getX() - downX, dy = e.getY() - downY;
+                        if (dx * dx + dy * dy < touchSlop * touchSlop) return true;
+                        dragMoved = true;
+                    }
                     powerX = clamp(Math.round(mx - dragOffX), HudTakeover.W - HudTakeover.POWER_W);
                     powerY = clamp(Math.round(my - dragOffY), HudTakeover.H - HudTakeover.POWER_H);
                     invalidate();
@@ -161,9 +183,24 @@ final class HudLayoutEditor extends View {
                 }
                 return false;
             case MotionEvent.ACTION_UP:
+                boolean tapPower = dragMode == 1 && !dragMoved;
+                if (dragMode != 0) {
+                    dragMode = 0;
+                    dragMoved = false;
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                    if (tapPower) {
+                        if (powerTapListener != null) powerTapListener.onPowerTap();
+                    } else {
+                        HudTakeover.saveLayout(getContext(), powerX, powerY, badgeX, badgeY);
+                        invalidate();
+                    }
+                    return true;
+                }
+                return false;
             case MotionEvent.ACTION_CANCEL:
                 if (dragMode != 0) {
                     dragMode = 0;
+                    dragMoved = false;
                     if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
                     HudTakeover.saveLayout(getContext(), powerX, powerY, badgeX, badgeY);
                     invalidate();

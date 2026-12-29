@@ -13,7 +13,6 @@ import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
-import android.view.TextureView;
 
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -42,8 +41,11 @@ final class HudTakeover {
     static final int DEF_BADGE_X = W - BADGE_W - 8, DEF_BADGE_Y = H - BADGE_H - 8;
     static final String PREF_POWER_X = "hud_power_x", PREF_POWER_Y = "hud_power_y";
     static final String PREF_BADGE_X = "hud_badge_x", PREF_BADGE_Y = "hud_badge_y";
+    static final String PREF_POWER_STYLE = "hud_power_style";
+    static final int POWER_STYLE_BAR = 0, POWER_STYLE_BAR_SHIFTED = 1;
     private static final int CAP_W = 640, CAP_H = 360;
-    private static final int CAM_CAPTURE_FPS = 60;
+    // 摄像头源约 30fps；取帧已从 GPU 回读改成纯 CPU 拷贝，30fps 足够且不再占用主线程做回读。
+    private static final int CAM_CAPTURE_FPS = 30;
 
     interface Listener { void onStatus(String text); }
 
@@ -116,6 +118,29 @@ final class HudTakeover {
         saveLayout(ctx, DEF_POWER_X, DEF_POWER_Y, DEF_BADGE_X, DEF_BADGE_Y);
     }
 
+    static int getPowerStyle(Context ctx) {
+        SharedPreferences sp = ctx.getSharedPreferences("q07plugin", Context.MODE_PRIVATE);
+        return sp.getInt(PREF_POWER_STYLE, POWER_STYLE_BAR) == POWER_STYLE_BAR_SHIFTED
+                ? POWER_STYLE_BAR_SHIFTED : POWER_STYLE_BAR;
+    }
+
+    static String powerStyleName(int style) {
+        return style == POWER_STYLE_BAR_SHIFTED
+                ? "新条形（回收80/输出160）" : "原条形（回收80/输出150）";
+    }
+
+    static int setPowerStyle(Context ctx, int style) {
+        style = style == POWER_STYLE_BAR_SHIFTED ? POWER_STYLE_BAR_SHIFTED : POWER_STYLE_BAR;
+        ctx.getSharedPreferences("q07plugin", Context.MODE_PRIVATE).edit()
+                .putInt(PREF_POWER_STYLE, style).apply();
+        HudTakeover p = current;
+        if (p != null) {
+            p.powerStyle = style;
+            p.wakeUp();
+        }
+        return style;
+    }
+
     static void setBrightness(float b) {
         HudTakeover p = current;
         if (p != null) p.brightness = Math.max(0.5f, Math.min(3.0f, b));
@@ -135,6 +160,7 @@ final class HudTakeover {
     /** 当前 HUD 实际切换到的摄像头侧；未收到该侧首帧前保持 0（仪表布局）。 */
     private int activeSide;
     private volatile int powerX, powerY, badgeX, badgeY;
+    private volatile int powerStyle;
     private int drawnPowerX = Integer.MIN_VALUE, drawnPowerY, drawnBadgeX, drawnBadgeY;
     private int camDstSide;
     private final Object wakeLock = new Object();
@@ -154,20 +180,25 @@ final class HudTakeover {
 
     private long lastNativeSeq = -1;
     private long lastPowerVer = -1;
+    private int lastPowerStyle = -1;
     private int lastLayoutSide = -2;
     private float appliedGain = -1f;
 
     private Bitmap panelBmp;
     private Canvas panelCanvas;
     private byte[] panelPix;
+    private ByteBuffer panelBuf;
     private Bitmap badgeBmp;
     private Canvas badgeCanvas;
     private byte[] badgePix;
+    private ByteBuffer badgeBuf;
     private Bitmap camDst;
     private Canvas camCanvas;
     private Paint camPaint;
     private byte[] camPix;
     private ByteBuffer camBuf;
+    private final Rect camSrcRect = new Rect();
+    private final RectF camDstRect = new RectF();
 
     // 摄像头抓帧
     private static final class CamFrame {
@@ -178,7 +209,6 @@ final class HudTakeover {
     private final ArrayBlockingQueue<CamFrame> camQueue = new ArrayBlockingQueue<>(1);
     private final ArrayBlockingQueue<Bitmap> camPool = new ArrayBlockingQueue<>(3);
     private volatile int captureSide;
-    private volatile TextureView cameraTexture;
     private long lastCapturedRendered = -1;
     private boolean poolReady;
 
@@ -187,20 +217,15 @@ final class HudTakeover {
             if (!running || captureSide == 0 || cameraSide != captureSide) return;
             long t0 = android.os.SystemClock.uptimeMillis();
             try {
-                if (camQueue.remainingCapacity() > 0) {
-                    TextureView tv = cameraTexture;
-                    if ((tv == null || !tv.isAvailable()) && camera != null) {
-                        tv = camera.textureOf(captureSide);
-                        cameraTexture = tv;
-                    }
-                    long rendered = camera == null ? -1 : camera.renderedFrames(captureSide);
-                    boolean ready = camera == null || rendered > 0;
-                    boolean isNew = camera == null || rendered != lastCapturedRendered;
-                    if (ready && isNew && tv != null && tv.isAvailable()) {
+                if (camQueue.remainingCapacity() > 0 && camera != null) {
+                    long rendered = camera.renderedFrames(captureSide);
+                    boolean ready = rendered > 0;
+                    boolean isNew = rendered != lastCapturedRendered;
+                    if (ready && isNew) {
                         Bitmap bmp = camPool.poll();
                         if (bmp != null) {
                             Bitmap out = null;
-                            try { out = tv.getBitmap(bmp); } catch (Throwable ignored) {}
+                            try { out = camera.captureFrame(captureSide, bmp); } catch (Throwable ignored) {}
                             if (out != null) {
                                 lastCapturedRendered = rendered;
                                 if (!running || captureSide != cameraSide || !camQueue.offer(new CamFrame(out, captureSide))) {
@@ -234,6 +259,8 @@ final class HudTakeover {
         powerY = layout[1];
         badgeX = layout[2];
         badgeY = layout[3];
+        powerStyle = sp.getInt(PREF_POWER_STYLE, POWER_STYLE_BAR) == POWER_STYLE_BAR_SHIFTED
+                ? POWER_STYLE_BAR_SHIFTED : POWER_STYLE_BAR;
     }
 
     private void status(String s) {
@@ -305,7 +332,6 @@ final class HudTakeover {
         main.post(() -> {
             int old = captureSide;
             captureSide = 0;
-            cameraTexture = null;
             if (old != 0 && camera != null) {
                 try { camera.captureRelease(old); } catch (Throwable ignored) {}
             }
@@ -345,7 +371,6 @@ final class HudTakeover {
         main.removeCallbacks(captureTick);
         int old = captureSide;
         captureSide = 0;
-        cameraTexture = null;
         CamFrame cf;
         while ((cf = camQueue.poll()) != null) recyclePool(cf.bmp);
         if (old != 0 && camera != null) {
@@ -357,7 +382,6 @@ final class HudTakeover {
         lastCapturedRendered = -1;
         try {
             camera.captureBoost(side, CAP_W, CAP_H);
-            cameraTexture = camera.textureOf(side);
         } catch (Throwable t) {
             Log.w(TAG, "captureBoost: " + t);
         }
@@ -484,14 +508,23 @@ final class HudTakeover {
                 }
 
                 long animNow = System.nanoTime();
-                if (layoutChanged || pver != lastPowerVer || (animating && animNow >= nextAnimFrameNs)) {
+                boolean styleChanged = powerStyle != lastPowerStyle;
+                if (layoutChanged || pver != lastPowerVer || styleChanged
+                        || (animating && animNow >= nextAnimFrameNs)) {
                     long ms = animNow / 1_000_000L;
+                    if (styleChanged) {
+                        lastPowerStyle = powerStyle;
+                        meter.setStyle(powerStyle, ms);
+                    }
                     if (layoutChanged || pver != lastPowerVer) {
                         lastPowerVer = pver;
                         meter.update(ms, kw, plugged, engine, soc);
                     }
                     animating = meter.draw(side == 0 ? panelCanvas : badgeCanvas, ms, side != 0);
-                    nextAnimFrameNs = animNow + (plugged ? 80_000_000L : 50_000_000L);
+                    // 数字过渡只有 80 ms，期间提到 30 fps 才能看到中间帧。
+                    long frameNs = meter.numberAnimating() ? 33_000_000L
+                            : plugged ? 80_000_000L : 50_000_000L;
+                    nextAnimFrameNs = animNow + frameNs;
                     writeOverlay(frame, outRowBytes, side, px, py, bx, by);
                     dirty = true;
                 }
@@ -556,7 +589,7 @@ final class HudTakeover {
                     winNative = sentNative;
                     winCam = sentCam;
                 }
-                long waitNs = 20_000_000L;
+                long waitNs = 50_000_000L;
                 if (animating) waitNs = Math.min(waitNs, Math.max(0L, nextAnimFrameNs - nowNs));
                 if (dirty && nseq > 0 && nowNs < nextAllowedNs) {
                     waitNs = Math.min(waitNs, nextAllowedNs - nowNs);
@@ -592,9 +625,11 @@ final class HudTakeover {
         panelBmp = Bitmap.createBitmap(POWER_W, POWER_H, Bitmap.Config.RGB_565);
         panelCanvas = new Canvas(panelBmp);
         panelPix = new byte[panelBmp.getRowBytes() * POWER_H];
+        panelBuf = ByteBuffer.wrap(panelPix);
         badgeBmp = Bitmap.createBitmap(BADGE_W, BADGE_H, Bitmap.Config.RGB_565);
         badgeCanvas = new Canvas(badgeBmp);
         badgePix = new byte[badgeBmp.getRowBytes() * BADGE_H];
+        badgeBuf = ByteBuffer.wrap(badgePix);
         camDst = Bitmap.createBitmap(CAM_W, CAM_H, Bitmap.Config.RGB_565);
         camCanvas = new Canvas(camDst);
         camPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
@@ -633,12 +668,13 @@ final class HudTakeover {
         int bw = bmp.getWidth(), bh = bmp.getHeight();
         int rb = bmp.getRowBytes();
         byte[] dst;
-        if (bmp == panelBmp) dst = panelPix;
-        else if (bmp == badgeBmp) dst = badgePix;
-        else if (bmp == camDst) dst = camPix;
+        ByteBuffer buf;
+        if (bmp == panelBmp) { dst = panelPix; buf = panelBuf; }
+        else if (bmp == badgeBmp) { dst = badgePix; buf = badgeBuf; }
+        else if (bmp == camDst) { dst = camPix; buf = camBuf; }
         else return;
-        if (dst.length < rb * bh) return;
-        ByteBuffer buf = ByteBuffer.wrap(dst);
+        if (dst == null || buf == null || dst.length < rb * bh) return;
+        buf.rewind();
         bmp.copyPixelsToBuffer(buf);
         int copy = bw * 2;
         for (int y = 0; y < bh; y++) {
@@ -669,7 +705,7 @@ final class HudTakeover {
         }
         int sw = src.getWidth(), sh = src.getHeight();
         camCanvas.drawColor(Color.BLACK);
-        Rect srcRect = new Rect(0, 0, sw, sh);
+        camSrcRect.set(0, 0, sw, sh);
         float srcAspect = (float) sw / sh;
         float dstAspect = (float) CAM_W / CAM_H;
         float dw, dh;
@@ -681,16 +717,16 @@ final class HudTakeover {
             dw = CAM_H * srcAspect;
         }
         float dx = (CAM_W - dw) / 2f, dy = (CAM_H - dh) / 2f;
-        RectF dstRect = new RectF(dx, dy, dx + dw, dy + dh);
+        camDstRect.set(dx, dy, dx + dw, dy + dh);
         String m = sp.getString(side == CameraOverlay.SIDE_LEFT ? "mirror_left" : "mirror_right", "h");
         boolean mirrorH = m != null && m.contains("h");
         if (mirrorH) {
             camCanvas.save();
             camCanvas.scale(-1f, 1f, CAM_W / 2f, CAM_H / 2f);
-            camCanvas.drawBitmap(src, srcRect, dstRect, camPaint);
+            camCanvas.drawBitmap(src, camSrcRect, camDstRect, camPaint);
             camCanvas.restore();
         } else {
-            camCanvas.drawBitmap(src, srcRect, dstRect, camPaint);
+            camCanvas.drawBitmap(src, camSrcRect, camDstRect, camPaint);
         }
         camBuf.rewind();
         camDst.copyPixelsToBuffer(camBuf);

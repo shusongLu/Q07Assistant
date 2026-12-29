@@ -12,7 +12,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
 import android.util.Log;
-import android.view.TextureView;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -26,8 +25,8 @@ import java.util.concurrent.ArrayBlockingQueue;
  * 把车机侧摄像头（RTSP 172.16.6.26:8888/rt 或 /lt）抓成 JPEG，按 HUDUtil 协议推到
  * ws://172.16.119.2:10002，显示在 HUD 上。
  *
- * 复用 CameraOverlay 已经建好的隐藏 TextureView 解码画面（避免再开一条 RTSP 会话抢流），
- * 把该隐藏窗口临时放大到 384x216，然后周期 getBitmap -> 裁剪/镜像/缩放 -> JPEG(70) -> WS。
+ * 复用 CameraOverlay 已经建好的解码画面（避免再开一条 RTSP 会话抢流），
+ * 周期从 CameraOverlay.captureFrame() 取 CPU Bitmap -> 裁剪/镜像/缩放 -> JPEG(70) -> WS。
  */
 final class HudCameraPush {
     private static final String TAG = "Q07HudCam";
@@ -49,12 +48,17 @@ final class HudCameraPush {
     private final int seconds;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ArrayBlockingQueue<Bitmap> encQueue = new ArrayBlockingQueue<>(1);
+    private final ArrayBlockingQueue<Bitmap> capPool = new ArrayBlockingQueue<>(3);
     private final Object jpegLock = new Object();
+    private final Rect encSrcRect = new Rect();
+    private final RectF encDstRect = new RectF();
+    private final ByteArrayOutputStream encBos = new ByteArrayOutputStream(16 * 1024);
+    private Bitmap encDst;
+    private Canvas encCanvas;
 
     private volatile boolean running = true;
     private volatile byte[] latestJpeg;
     private volatile long jpegSeq = 0;
-    private TextureView texture;
     private Thread encThread;
     private Thread sendThread;
     private Socket socket;
@@ -105,7 +109,6 @@ final class HudCameraPush {
         sendThread.start();
         main.post(() -> {
             camera.captureBoost(side, CAP_W, CAP_H);
-            texture = camera.textureOf(side);
             main.postDelayed(this::captureTick, 300);
         });
         if (seconds > 0) {
@@ -127,23 +130,28 @@ final class HudCameraPush {
         try { if (sendThread != null) sendThread.interrupt(); } catch (Throwable ignored) {}
         try { if (encThread != null) encThread.interrupt(); } catch (Throwable ignored) {}
         try { if (socket != null) socket.close(); } catch (Throwable ignored) {}
-        Bitmap b = encQueue.poll();
-        if (b != null) { try { b.recycle(); } catch (Throwable ignored) {} }
+        Bitmap b;
+        while ((b = encQueue.poll()) != null) { try { b.recycle(); } catch (Throwable ignored) {} }
+        while ((b = capPool.poll()) != null) { try { b.recycle(); } catch (Throwable ignored) {} }
     }
 
-    // ---------------------------------------------------------------- 抓帧（主线程）
+    private void releaseCaptureBitmap(Bitmap b) {
+        if (b == null) return;
+        if (!capPool.offer(b)) { try { b.recycle(); } catch (Throwable ignored) {} }
+    }
+
+    // ---------------------------------------------------------------- 抓帧（主线程，只做 CPU 拷贝）
 
     private void captureTick() {
         if (!running) return;
         try {
-            TextureView tv = texture;
-            if (tv != null && tv.isAvailable()) {
-                Bitmap bmp = tv.getBitmap(CAP_W, CAP_H);
-                if (bmp != null) {
-                    if (!encQueue.offer(bmp)) {
-                        bmp.recycle();
-                    }
-                }
+            Bitmap bmp = capPool.poll();
+            if (bmp == null) bmp = Bitmap.createBitmap(CAP_W, CAP_H, Bitmap.Config.ARGB_8888);
+            Bitmap out = camera == null ? null : camera.captureFrame(side, bmp);
+            if (out != null) {
+                if (!encQueue.offer(out)) releaseCaptureBitmap(out);
+            } else {
+                releaseCaptureBitmap(bmp);
             }
         } catch (Throwable t) {
             Log.w(TAG, "capture: " + t);
@@ -161,13 +169,19 @@ final class HudCameraPush {
             Bitmap src = null;
             try {
                 src = encQueue.take();
-                if (!running) { src.recycle(); break; }
-                Bitmap dst = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
-                Canvas c = new Canvas(dst);
+                if (!running) { releaseCaptureBitmap(src); break; }
+                if (encDst == null) {
+                    encDst = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+                    encCanvas = new Canvas(encDst);
+                }
+                Bitmap dst = encDst;
+                Canvas c = encCanvas;
                 c.drawColor(Color.BLACK);
                 int sw = src.getWidth(), sh = src.getHeight();
-                Rect srcRect = new Rect(0, 0, sw, sh);
-                RectF dstRect = new RectF(0, 0, outW, outH);
+                encSrcRect.set(0, 0, sw, sh);
+                encDstRect.set(0, 0, outW, outH);
+                Rect srcRect = encSrcRect;
+                RectF dstRect = encDstRect;
                 if (fit) {
                     float scale = Math.min((float) outW / sw, (float) outH / sh);
                     float dw = sw * scale, dh = sh * scale;
@@ -195,12 +209,11 @@ final class HudCameraPush {
                 } else {
                     c.drawBitmap(src, srcRect, dstRect, paint);
                 }
-                ByteArrayOutputStream bos = new ByteArrayOutputStream(16 * 1024);
-                dst.compress(Bitmap.CompressFormat.JPEG, 70, bos);
-                dst.recycle();
-                src.recycle();
+                encBos.reset();
+                dst.compress(Bitmap.CompressFormat.JPEG, 70, encBos);
+                releaseCaptureBitmap(src);
                 src = null;
-                byte[] jpg = bos.toByteArray();
+                byte[] jpg = encBos.toByteArray();
                 synchronized (jpegLock) {
                     latestJpeg = jpg;
                     jpegSeq++;
@@ -213,10 +226,10 @@ final class HudCameraPush {
                             + " src=" + sw + "x" + sh + " out=" + outW + "x" + outH);
                 }
             } catch (InterruptedException ie) {
-                if (src != null) { try { src.recycle(); } catch (Throwable ignored) {} }
+                if (src != null) releaseCaptureBitmap(src);
                 break;
             } catch (Throwable t) {
-                if (src != null) { try { src.recycle(); } catch (Throwable ignored) {} }
+                if (src != null) releaseCaptureBitmap(src);
                 if (running) Log.w(TAG, "encode: " + t);
             }
         }

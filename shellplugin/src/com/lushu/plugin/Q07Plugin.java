@@ -189,6 +189,15 @@ public class Q07Plugin implements Plugin {
     private volatile float bcuPowerW;         // packVolt * bcuCurrent（有符号 W，正=充电，负=放电）
     private volatile int bcuRemainMin = -1;   // BCU[9] 预计放电时间（分钟）
     private volatile int bcuEnergyX10 = -1;   // BCU[4] 剩余可用能量（0.1 kWh）
+    // 电池健康度 SOH：来自独立的 CAN2DDS 订阅，不走 SoA。
+    private volatile boolean canSohStartTried;
+    private volatile long canSohStartedAt;
+    private volatile int sohTenths = -1;       // 0.1% 单位，-1=无数据
+    private volatile int lastLoggedSoh = -1;
+    private volatile long sohPollAt;
+    private volatile boolean sohConfigRunning;
+    private volatile long sohConfigLastAt;
+    private volatile int sohConfigAttempts;
     private volatile int vcuSts0 = -1, vcuSts21 = -1;
     private volatile int busX10;
     private static final class EngineSample {
@@ -361,6 +370,7 @@ public class Q07Plugin implements Plugin {
     private TextView tvHudSniff;
     private Switch swHudTakeover;
     private TextView tvHudTakeover;
+    private TextView tvHudPowerStyle;
     private volatile boolean syncingTakeoverSwitch;
     private boolean hudTakeoverRetryPending;
     private int hudTakeoverRetryCount;
@@ -792,6 +802,30 @@ public class Q07Plugin implements Plugin {
                         }, "q07-set").start();
                         return;
                     }
+                    if (action.endsWith(".SOA_GET")) {
+                        final int id = i.getIntExtra("id", -1);
+                        new Thread(() -> {
+                            try {
+                                if (soa == null) initSoa();
+                                if (soa == null || mGet == null) {
+                                    Log.w(TAG, "SOA_GET no soa");
+                                    return;
+                                }
+                                Object p = mGet.invoke(soa, id);
+                                Object v = p == null ? null : mVal.invoke(p);
+                                String out;
+                                if (v instanceof int[]) out = java.util.Arrays.toString((int[]) v);
+                                else if (v instanceof long[]) out = java.util.Arrays.toString((long[]) v);
+                                else if (v instanceof Object[]) out = java.util.Arrays.toString((Object[]) v);
+                                else out = String.valueOf(v);
+                                Log.i(TAG, "SOA_GET id=0x" + Integer.toHexString(id) + " val=" + out);
+                                ui.post(() -> toast("SOA " + id + " = " + out));
+                            } catch (Throwable t) {
+                                Log.w(TAG, "SOA_GET ERR " + t);
+                            }
+                        }, "q07-soa-get").start();
+                        return;
+                    }
                     if (action.endsWith(".API_BACK")) {
                         ui.post(() -> apiBack());
                         return;
@@ -835,6 +869,7 @@ public class Q07Plugin implements Plugin {
             simf.addAction("com.lushu.q07shell.API_OPEN");
             simf.addAction("com.lushu.q07shell.API_SETS");
             simf.addAction("com.lushu.q07shell.API_SEND");
+            simf.addAction("com.lushu.q07shell.SOA_GET");
             simf.addAction("com.lushu.q07shell.API_BACK");
             ctx.registerReceiver(simReceiver, simf);
         } catch (Throwable ignored) {
@@ -1775,7 +1810,8 @@ public class Q07Plugin implements Plugin {
         boolean range = "剩余里程".equals(key);
         TextView value = reading(key, range ? 24 : 19, range ? cAccent : cText);
         if (!"充电状态".equals(key) && !"预计放电时间".equals(key)
-                && !"电源".equals(key) && !"转向灯".equals(key)) {
+                && !"电源".equals(key) && !"转向灯".equals(key)
+                && !"电池健康度".equals(key)) {
             value.setTag(new NumericTransition(value, key));
         }
         value.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
@@ -1827,7 +1863,7 @@ public class Q07Plugin implements Plugin {
         strip.setAlpha(0f);
         strip.setTranslationY(dp(8));
         strip.animate().alpha(1f).translationY(0).setDuration(350).start();
-        TextView details = tv("速度条满格为 240 km/h，电量条每格 5%。\n正值充电，负值放电。方向按电池电流判断，包含能量回收。\n电池功率 = 电池总压 × 总电流（BCU 实时）\nSOA 0.5 秒刷新，CA 充电功率 2 秒刷新。", 14, cSub, false);
+        TextView details = tv("速度条满格为 240 km/h，电量条每格 5%。\n正值充电，负值放电。方向按电池电流判断，包含能量回收。\n电池功率 = 电池总压 × 总电流（BCU 实时）\n电池健康度 SOH 来自 BCU 的 BcuSoh 信号（CAN 0x2A5）。\nSOA 0.5 秒刷新，CA 充电功率 2 秒刷新。", 14, cSub, false);
         details.setVisibility(View.GONE);
         TextView toggle = tv("查看公式与刷新频率", 14, cAccent, true);
         toggle.setMinHeight(dp(48));
@@ -1840,7 +1876,7 @@ public class Q07Plugin implements Plugin {
         header.addView(toggle);
         page.addView(details);
 
-        pair(page, dataGroup("动力电池", "电池电压", "电池电流", "母线电压", "剩余可用能量"),
+        pair(page, dataGroup("动力电池", "电池电压", "电池电流", "母线电压", "剩余可用能量", "电池健康度"),
                 dataGroup("充电与放电", "充电状态", "充电功率", "充电电流", "预计放电时间"));
         pair(page, dataGroup("车辆状态", "电源", "转向灯"),
                 dataGroup("发动机", "发动机转速", "目标转速"));
@@ -1971,6 +2007,9 @@ public class Q07Plugin implements Plugin {
             if ("车速".equals(key)) return String.format(Locale.US, "%.1f km/h", n);
             if (!"电池功率".equals(key)) {
                 if (target.endsWith(" rpm")) return Math.round(n) + " rpm";
+                if ("总里程".equals(key) && target.endsWith(" km")) {
+                    return String.format(Locale.US, "%.1f km", n);
+                }
                 if (target.endsWith(" km")) return Math.round(n) + " km";
                 if (target.endsWith(" kW")) return String.format(Locale.US, "%.2f kW", n);
                 if (target.endsWith(" kWh")) return String.format(Locale.US, "%.1f kWh", n);
@@ -3463,6 +3502,21 @@ public class Q07Plugin implements Plugin {
     }
 
     private void buildCameraPage(LinearLayout page) {
+        LinearLayout viewer = card("查看摄像头");
+        note(viewer, "Camera2 共 6 路：0 / 1 / 2 / 3 / 8 / 9；DMS 常占用 8/9，WisdomId 常占用 3，系统相机常占用 1。"
+                + "点开后逐路预览，占用或不可用会显示原因。EVS 车外环视 4 路走独立通道。");
+        viewer.addView(primary("打开摄像头列表", v -> {
+            try {
+                Intent it = new Intent();
+                it.setClassName(ctx, "com.lushu.q07shell.CameraListActivity");
+                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(it);
+            } catch (Throwable t) {
+                toast("打开摄像头列表失败：" + t);
+            }
+        }));
+        page.addView(viewer);
+
         LinearLayout sw = card("转向灯联动");
         swCamera = new Switch(ctx);
         styleSwitch(swCamera, "启用侧摄像头");
@@ -4386,6 +4440,34 @@ public class Q07Plugin implements Plugin {
         tvHudNav.setText(sb.toString());
     }
 
+    private void updateHudPowerStyleLabel(int style) {
+        if (tvHudPowerStyle == null) return;
+        tvHudPowerStyle.setText("功率仪表样式：" + HudTakeover.powerStyleName(style)
+                + " · 轻点功率仪表框选择");
+    }
+
+    private void showHudPowerStyleDialog() {
+        android.app.Activity activity = host.activity();
+        if (activity == null || activity.isFinishing()) return;
+        final String[] labels = {
+                "原条形 · 回收 80 / 输出 150（分隔线居中）",
+                "新条形 · 回收 80 / 输出 160（分隔线偏左）"
+        };
+        int current = HudTakeover.getPowerStyle(ctx);
+        int theme = darkNow ? android.R.style.Theme_Material_Dialog_Alert
+                : android.R.style.Theme_Material_Light_Dialog_Alert;
+        new android.app.AlertDialog.Builder(activity, theme)
+                .setTitle("功率仪表样式")
+                .setSingleChoiceItems(labels, current, (dialog, which) -> {
+                    dialog.dismiss();
+                    int style = HudTakeover.setPowerStyle(ctx, which);
+                    updateHudPowerStyleLabel(style);
+                    toast("HUD 功率仪表：" + HudTakeover.powerStyleName(style));
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
     private void buildHudPage(LinearLayout page) {
         LinearLayout takeover = card("HUD 接管（原车 SR/地图 + 功率）");
         boolean takeoverSaved = sp.getBoolean("hud_takeover", false);
@@ -4414,10 +4496,15 @@ public class Q07Plugin implements Plugin {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         elp.topMargin = dp(10);
         takeover.addView(editor, elp);
+        tvHudPowerStyle = tv("功率仪表样式：" + HudTakeover.powerStyleName(HudTakeover.getPowerStyle(ctx))
+                + " · 轻点功率仪表框选择", 13, cSub, false);
+        tvHudPowerStyle.setPadding(0, dp(6), 0, 0);
+        takeover.addView(tvHudPowerStyle);
+        editor.setPowerTapListener(this::showHudPowerStyleDialog);
         note(takeover, "HUD 画面 753×254：拖动橙色「功率仪表」("
                 + HudTakeover.POWER_W + "×" + HudTakeover.POWER_H
                 + ") 或蓝色「转向角标」(" + HudTakeover.BADGE_W + "×" + HudTakeover.BADGE_H
-                + ") 调整位置，松手即保存并实时生效。");
+                + ") 调整位置，松手即保存并实时生效；轻点功率仪表框选择样式。");
         Button resetHud = mkButton("重置位置", false);
         resetHud.setOnClickListener(v -> {
             editor.reset();
@@ -5986,7 +6073,9 @@ public class Q07Plugin implements Plugin {
         });
         perf.addView(swDiag);
         note(perf, "只停纯日志/诊断采集服务，不影响导航、语音、摄像头、HUD 等任何功能；"
-                + "关闭开关即恢复原厂状态，开机后自动按开关状态应用。");
+                + "关闭开关即恢复原厂状态，开机后自动按开关状态应用。\n"
+                + "读取电池健康度 SOH 时，若 CAN 订阅尚未配置，会短暂启动 data-collect-center 下发订阅，"
+                + "拿到数据后自动停回（该开关保持开启时）。");
 
         // 调试（无线 ADB）
         LinearLayout dbg = card("调试（无线 ADB）");
@@ -6410,12 +6499,14 @@ public class Q07Plugin implements Plugin {
      */
     private void turnLoop() {
         while (running) {
+            long sleepMs = 40L;
             try {
                 if (!screenOn) {
                     Thread.sleep(500);
                     continue;
                 }
                 boolean callbackActive = turnEventSeen;
+                if (callbackActive) sleepMs = 200L;   // 回调可用时只需低频做过期/兜底检查
                 long now = System.currentTimeMillis();
                 boolean callbackFresh = callbackActive && now - turnEventAt < 3000L;
                 boolean shouldRead = !callbackActive
@@ -6434,7 +6525,7 @@ public class Q07Plugin implements Plugin {
             } catch (Throwable ignored) {
             }
             try {
-                Thread.sleep(40L);
+                Thread.sleep(sleepMs);
             } catch (InterruptedException e) {
                 return;
             }
@@ -6593,7 +6684,8 @@ public class Q07Plugin implements Plugin {
             gearInvalid = a.length > 1 ? a[1] : 0;
             panelGearAt = mono;
         } else if (id == ID_VEH_SPD && a.length >= 1) {
-            speed = a[0] * 0.1f;
+            // 车速信号本身就是 km/h 整数（接口范围 0–460），不要再乘 0.1。
+            speed = a[0];
         } else if (id == ID_POWER_SHIFT && a.length >= 1) {
             powerShift = a[0];
         } else if (id == ID_RESI_MILG && a.length >= 1) {
@@ -7199,93 +7291,168 @@ public class Q07Plugin implements Plugin {
         return "静置";
     }
 
+    private void ensureCanSohStarted() {
+        if (canSohStartTried) return;
+        canSohStartTried = true;
+        Thread t = new Thread(() -> {
+            boolean ok = CanSoh.start();
+            canSohStartedAt = android.os.SystemClock.elapsedRealtime();
+            Log.i(TAG, "CAN SOH start=" + ok + " err=" + CanSoh.lastError());
+        }, "q07-can-soh");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void updateSohDisplay(long tick) {
+        if (CanSoh.isStarted() && tick - sohPollAt >= 1000) {
+            sohPollAt = tick;
+            sohTenths = CanSoh.sohTenths();
+            if (sohTenths > 0) sohConfigAttempts = 0;
+            if (sohTenths > 0 && sohTenths != lastLoggedSoh) {
+                lastLoggedSoh = sohTenths;
+                Log.i(TAG, "SOH=" + String.format(Locale.US, "%.1f%%", sohTenths / 10f));
+            }
+        }
+        int v = sohTenths;
+        setVal("电池健康度", v > 0 ? String.format(Locale.US, "%.1f %%", v / 10f) : "—");
+    }
+
+    /**
+     * 数据页首次显示时若还没 SOH，短暂拉起 data-collect-center 让它按原厂
+     * tempConfig 下发 CAN2DDS 订阅；拿到 SOH 后按“停用诊断服务”开关恢复。
+     * CAN2DDS 的订阅列表会保留在 VIU 侧，所以正常情况下不会反复启动。
+     */
+    private void maybeEnsureSohCanConfig(long tick) {
+        if (sohTenths > 0 || !CanSoh.isStarted()) return;
+        if (sohConfigRunning) return;
+        if (canSohStartedAt <= 0 || tick - canSohStartedAt < 4000) return;
+        if (sohConfigAttempts >= 3) return;
+        if (sohConfigLastAt > 0 && tick - sohConfigLastAt < 60000) return;
+        sohConfigAttempts++;
+        sohConfigRunning = true;
+        sohConfigLastAt = tick;
+        Thread t = new Thread(() -> {
+            try {
+                boolean wasRunning = "running".equals(prop("init.svc.data-collect-center"));
+                Log.i(TAG, "SOH config start: data-collect-center wasRunning=" + wasRunning);
+                if (!wasRunning) sysPropSet("ctl.start", "data-collect-center");
+                boolean got = false;
+                for (int i = 0; i < 75; i++) {
+                    if (CanSoh.sohTenths() > 0) { got = true; break; }
+                    Thread.sleep(200L);
+                }
+                boolean stopDiag = sp.getBoolean("perf_stop_diag", true);
+                Log.i(TAG, "SOH config done: got=" + got + " stopDiag=" + stopDiag);
+                if (!wasRunning && stopDiag) sysPropSet("ctl.stop", "data-collect-center");
+            } catch (Throwable e) {
+                Log.w(TAG, "SOH config failed: " + e);
+            } finally {
+                sohConfigRunning = false;
+            }
+        }, "q07-soh-config");
+        t.setDaemon(true);
+        t.start();
+    }
+
     private void render() {
         if (tvStatus == null) return;
         tvMusic = liveVals.get("媒体");
-
-        // Vehicle.drive.totalCurrent 车端实际只反映充电侧电流（DriveModel: f<0 ? |f| : 0），
-        // 行驶/放电时为 0；所以这里只显示“充电功率”，不再把它当电池包功率/放电功率。
-        boolean isCharging = charging || (caOk && caCurrent > 0.5f);
-        String dir = isCharging ? "充电中（发电/接桩）" : "未充电";
-        if (caOk && caCurrent > 0.5f) {
-            float kw = caVoltage * caCurrent / 1000f;
-            setVal("充电功率", String.format(Locale.US, "%.2f kW", kw));
-            setVal("充电电流", String.format(Locale.US, "%.1f A", caCurrent));
-        } else if (isCharging) {
-            setVal("充电功率", "充电中");
-            setVal("充电电流", caOk ? String.format(Locale.US, "%.1f A", caCurrent) : "—");
-        } else {
-            setVal("充电功率", caOk ? "未充电" : "—");
-            setVal("充电电流", caOk ? "未充电" : "—");
-        }
-
-        setVal("充电状态", dir);
-        setVal("电池电压", packVolt > 0 ? String.format(Locale.US, "%.1f V", packVolt) : "—");
-        setVal("电池电流", packVolt > 0 ? String.format(Locale.US, "%+.1f A", bcuCurrent) : "—");
-        String bcuDir = currentBcuDir();
-        String bcuPowerText;
-        if (packVolt <= 0) {
-            bcuPowerText = "—";
-        } else if (Math.abs(bcuPowerW) < 1f) {
-            bcuPowerText = "0 W";
-        } else if (Math.abs(bcuPowerW) >= 1000f) {
-            // 带正负号：+ 充电，- 放电（与 BCU[1] 电流符号一致）
-            bcuPowerText = String.format(Locale.US, "%+.2f kW", bcuPowerW / 1000f);
-        } else {
-            bcuPowerText = String.format(Locale.US, "%+d W", Math.round(bcuPowerW));
-        }
-        setVal("电池功率", bcuPowerText);
-        if (flow != null) {
-            flow.display(bcuDir);
-        }
-        setVal("充放电方向", "—".equals(bcuDir) ? "暂无数据"
-                : "回收".equals(bcuDir) ? "能量回收"
-                : "静置".equals(bcuDir) ? bcuDir : "正在" + bcuDir);
-        if (bcuRemainMin < 0 || bcuRemainMin >= 8190) {
-            setVal("预计放电时间", "—");
-        } else {
-            setVal("预计放电时间", String.format(Locale.US, "%d小时%02d分",
-                    bcuRemainMin / 60, bcuRemainMin % 60));
-        }
-        setVal("剩余可用能量", bcuEnergyX10 >= 0
-                ? String.format(Locale.US, "%.1f kWh", bcuEnergyX10 / 10f) : "—");
-        setVal("母线电压", busX10 > 0 ? String.format(Locale.US, "%.1f V", busX10 / 10f) : "—");
-        setVal("电量", String.format(Locale.US, "%d %%", soc));
-        setVal("剩余里程", String.format(Locale.US, "%d km", range));
-        setVal("总里程", String.format(Locale.US, "%d km", odo));
-        setVal("挡位", gearName(gear, gearInvalid));
-        setVal("车速", String.format(Locale.US, "%.1f km/h", speed));
-        setVal("电源", powerShiftName(powerShift));
-        setVal("转向灯", turnName(turn));
+        long sohNow = android.os.SystemClock.elapsedRealtime();
+        long tick = sohNow;
         EngineSample engine = engineSample;
-        long tick = android.os.SystemClock.elapsedRealtime();
         boolean engineFresh = soaReady && fresh(tick, engine.at);
         int engineRpm = engineFresh ? engine.actual : -1;
-        setVal("发动机转速", engineRpm >= 0 ? engineRpm + " rpm" : "—");
-        setVal("目标转速", engineFresh ? engine.target + " rpm" : "—");
-        setVal("增程器", reev[0] + " / " + reev[1] + " / " + reev[2] + " / " + reev[6]);
-        setVal("媒体", musicText);
-        if (apiLevel == 2 && curTab == TAB_API && uiVisible) refreshApiValues();
+        // 应用页面/副驾投屏不可见时（只留悬浮面板），跳过整页的字符串格式化和 TextView 更新，
+        // 25fps 的 SOA 事件刷新只驱动 panel.update。
+        boolean pageActive = screenOn && (uiVisible
+                || (presentation != null && presentation.isShowing()));
+        if (pageActive) {
+            boolean sohPageVisible = (uiVisible && curTab == 0)
+                    || (presentation != null && presentation.isShowing());
+            if (sohPageVisible) ensureCanSohStarted();
+            updateSohDisplay(sohNow);
+            if (sohPageVisible) maybeEnsureSohCanConfig(sohNow);
 
-        if (tvCamStatus != null) {
-            String s = "摄像头 " + (camFrames >= 0 ? (camFrames + " 帧") : "未启动")
-                    + "  ·  预连 " + preconnect
-                    + "  ·  " + (camera.activeSide() == CameraOverlay.SIDE_LEFT ? "左侧显示中"
-                    : camera.activeSide() == CameraOverlay.SIDE_RIGHT ? "右侧显示中" : "隐藏");
-            if (!s.contentEquals(tvCamStatus.getText())) tvCamStatus.setText(s);
-        }
-        if (tvPanelStatus != null) {
-            boolean p = sp.getBoolean("panel", true);
-            boolean e = sp.getBoolean("edit", false);
-            boolean ov;
-            try { ov = Settings.canDrawOverlays(ctx); } catch (Throwable t) { ov = false; }
-            String s = !ov ? "未授权 · 仅显示页内预览" : !p ? "悬浮窗已关闭"
-                    : e ? "可拖动悬浮窗，关闭编辑后锁定位置" : "位置已锁定 · 离开助手后显示";
-            if (!s.contentEquals(tvPanelStatus.getText())) tvPanelStatus.setText(s);
-        }
-        if (tvStatus != null) {
-            String st = "  ·  v" + appVersionName() + (soaReady ? " · SOA 就绪" : "");
-            if (!st.contentEquals(tvStatus.getText())) tvStatus.setText(st);
+            // Vehicle.drive.totalCurrent 车端实际只反映充电侧电流（DriveModel: f<0 ? |f| : 0），
+            // 行驶/放电时为 0；所以这里只显示“充电功率”，不再把它当电池包功率/放电功率。
+            boolean isCharging = charging || (caOk && caCurrent > 0.5f);
+            String dir = isCharging ? "充电中（发电/接桩）" : "未充电";
+            if (caOk && caCurrent > 0.5f) {
+                float kw = caVoltage * caCurrent / 1000f;
+                setVal("充电功率", String.format(Locale.US, "%.2f kW", kw));
+                setVal("充电电流", String.format(Locale.US, "%.1f A", caCurrent));
+            } else if (isCharging) {
+                setVal("充电功率", "充电中");
+                setVal("充电电流", caOk ? String.format(Locale.US, "%.1f A", caCurrent) : "—");
+            } else {
+                setVal("充电功率", caOk ? "未充电" : "—");
+                setVal("充电电流", caOk ? "未充电" : "—");
+            }
+
+            setVal("充电状态", dir);
+            setVal("电池电压", packVolt > 0 ? String.format(Locale.US, "%.1f V", packVolt) : "—");
+            setVal("电池电流", packVolt > 0 ? String.format(Locale.US, "%+.1f A", bcuCurrent) : "—");
+            String bcuDir = currentBcuDir();
+            String bcuPowerText;
+            if (packVolt <= 0) {
+                bcuPowerText = "—";
+            } else if (Math.abs(bcuPowerW) < 1f) {
+                bcuPowerText = "0 W";
+            } else if (Math.abs(bcuPowerW) >= 1000f) {
+                // 带正负号：+ 充电，- 放电（与 BCU[1] 电流符号一致）
+                bcuPowerText = String.format(Locale.US, "%+.2f kW", bcuPowerW / 1000f);
+            } else {
+                bcuPowerText = String.format(Locale.US, "%+d W", Math.round(bcuPowerW));
+            }
+            setVal("电池功率", bcuPowerText);
+            if (flow != null) {
+                flow.display(bcuDir);
+            }
+            setVal("充放电方向", "—".equals(bcuDir) ? "暂无数据"
+                    : "回收".equals(bcuDir) ? "能量回收"
+                    : "静置".equals(bcuDir) ? bcuDir : "正在" + bcuDir);
+            if (bcuRemainMin < 0 || bcuRemainMin >= 8190) {
+                setVal("预计放电时间", "—");
+            } else {
+                setVal("预计放电时间", String.format(Locale.US, "%d小时%02d分",
+                        bcuRemainMin / 60, bcuRemainMin % 60));
+            }
+            setVal("剩余可用能量", bcuEnergyX10 >= 0
+                    ? String.format(Locale.US, "%.1f kWh", bcuEnergyX10 / 10f) : "—");
+            setVal("母线电压", busX10 > 0 ? String.format(Locale.US, "%.1f V", busX10 / 10f) : "—");
+            setVal("电量", String.format(Locale.US, "%d %%", soc));
+            setVal("剩余里程", String.format(Locale.US, "%d km", range));
+            setVal("总里程", String.format(Locale.US, "%.1f km", odo * 0.1f));
+            setVal("挡位", gearName(gear, gearInvalid));
+            setVal("车速", String.format(Locale.US, "%.1f km/h", speed));
+            setVal("电源", powerShiftName(powerShift));
+            setVal("转向灯", turnName(turn));
+            setVal("发动机转速", engineRpm >= 0 ? engineRpm + " rpm" : "—");
+            setVal("目标转速", engineFresh ? engine.target + " rpm" : "—");
+            setVal("增程器", reev[0] + " / " + reev[1] + " / " + reev[2] + " / " + reev[6]);
+            setVal("媒体", musicText);
+            if (apiLevel == 2 && curTab == TAB_API && uiVisible) refreshApiValues();
+
+            if (tvCamStatus != null) {
+                String s = "摄像头 " + (camFrames >= 0 ? (camFrames + " 帧") : "未启动")
+                        + "  ·  预连 " + preconnect
+                        + "  ·  " + (camera.activeSide() == CameraOverlay.SIDE_LEFT ? "左侧显示中"
+                        : camera.activeSide() == CameraOverlay.SIDE_RIGHT ? "右侧显示中" : "隐藏");
+                if (!s.contentEquals(tvCamStatus.getText())) tvCamStatus.setText(s);
+            }
+            if (tvPanelStatus != null) {
+                boolean p = sp.getBoolean("panel", true);
+                boolean e = sp.getBoolean("edit", false);
+                boolean ov;
+                try { ov = Settings.canDrawOverlays(ctx); } catch (Throwable t) { ov = false; }
+                String s = !ov ? "未授权 · 仅显示页内预览" : !p ? "悬浮窗已关闭"
+                        : e ? "可拖动悬浮窗，关闭编辑后锁定位置" : "位置已锁定 · 离开助手后显示";
+                if (!s.contentEquals(tvPanelStatus.getText())) tvPanelStatus.setText(s);
+            }
+            if (tvStatus != null) {
+                String st = "  ·  v" + appVersionName() + (soaReady ? " · SOA 就绪" : "");
+                if (!st.contentEquals(tvStatus.getText())) tvStatus.setText(st);
+            }
         }
         long now = System.currentTimeMillis();
         if (now - lastKeepAt > 10000L) {

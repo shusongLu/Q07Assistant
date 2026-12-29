@@ -2,32 +2,42 @@ package com.lushu.plugin;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Matrix;
+import android.graphics.ImageFormat;
+import android.graphics.Paint;
 import android.graphics.PixelFormat;
-import android.graphics.SurfaceTexture;
+import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.media.Image;
+import android.media.ImageReader;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.util.Log;
-import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.Surface;
-import android.view.TextureView;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
+import java.nio.ByteBuffer;
+
 /**
  * 侧摄像头窗口（左右各一个，与 carapp 同款）：
- *  - 预连：留在原位 alpha 0.004 + 64×36，TextureView 持续出帧；
+ *  - 预连：留在原位 alpha 0.004 + 64×36，只解码不转像素、不渲染；
  *  - 打灯：放大到 camW×camH、alpha 1，另一侧自动隐藏；
  *  - 可拖动 / 右下角缩放 / 右上角 ✕（本次转向周期内不再弹）；
  *  - 左右可分别设置镜像模式：h(水平) / v(垂直) / hv / none。
  *
- * TextureView 是应用侧合成，setTransform 能真正翻转；SurfaceView 做不到。
+ * 解码链路：Q07RtspPlayer → MediaCodec(video/hevc) → ImageReader(YUV_420_888)
+ * → libq07cam 在后台线程直接转成 RGBA_8888 Bitmap（含缩放到 ≤960×540）。
+ * 显示用自定义 View + Canvas 画这张 Bitmap（镜像也在 Canvas 上做），
+ * HUD/推流侧通过 captureFrame() 从同一张 CPU Bitmap 取图 ——
+ * 不再经过 TextureView.getBitmap() 的 GPU→CPU 同步回读。
  * 所有窗口操作都在主线程执行（转向灯回调在数据线程里）。
  */
 public class CameraOverlay {
@@ -42,6 +52,8 @@ public class CameraOverlay {
     private static final float HIDDEN_ALPHA = 0.004f;
     private static final int HIDDEN_W = 64, HIDDEN_H = 36;
     private static final int MIN_W = 480, MAX_W = 2400;
+    /** 转码输出最大宽度：1080p 输入降到 960×540，显示/HUD 都够用且 CPU 省 4 倍。 */
+    private static final int MAX_OUT_W = 960;
 
     /** carapp 的默认布局。 */
     private static final int DEF_X = 470, DEF_Y = 745, DEF_W = 960, DEF_H = 540;
@@ -49,23 +61,64 @@ public class CameraOverlay {
     private class Side {
         final int idx;
         FrameLayout root;
-        volatile TextureView texture;
+        volatile CameraView view;
         TextView closeBtn, resizeBtn;
-        Surface surface;
-        volatile Q07RtspPlayer player;
         WindowManager.LayoutParams lp;
+        volatile Q07RtspPlayer player;
         volatile boolean added;
-        boolean surfaceReady;
         volatile boolean visible;
         volatile long renderedFrames;
         volatile long lastStartAt;
         volatile boolean starting;
         volatile boolean pendingShow;
-        /** 正在给 HUD 推流/抓帧：即使窗口隐藏也需要把解码帧画到 TextureView 上。 */
+        /** 正在给 HUD 推流/抓帧：即使窗口隐藏也要转换出新帧。 */
         volatile boolean captureActive;
         String mirror = "h";
 
+        // ImageReader 输出（后台解码线程使用）
+        final Object outputLock = new Object();
+        volatile ImageReader reader;
+        volatile HandlerThread frameThread;
+        volatile Handler frameHandler;
+        volatile int outW, outH;
+        final Object frameLock = new Object();
+        Bitmap frontBitmap;   // 已发布给显示/抓帧的最新帧
+        Bitmap backBitmap;    // 解码线程正在写入的缓冲
+        final int[] bumpPixel = new int[1];
+        final Paint capturePaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        final Rect captureDst = new Rect();
+
         Side(int idx) { this.idx = idx; }
+    }
+
+    /** 把解码后的 RGBA Bitmap 画到悬浮窗，镜像在 Canvas 上做。 */
+    private final class CameraView extends View {
+        final Side side;
+        final Rect dst = new Rect();
+
+        CameraView(Context c, Side side) {
+            super(c);
+            this.side = side;
+            setBackgroundColor(0xFF000000);
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            Side s = side;
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            String mode = s.mirror == null ? "h" : s.mirror;
+            boolean hz = mode.contains("h");
+            boolean vt = mode.contains("v");
+            synchronized (s.frameLock) {
+                Bitmap b = s.frontBitmap;
+                if (b == null) return;
+                dst.set(0, 0, w, h);
+                canvas.save();
+                if (hz || vt) canvas.scale(hz ? -1f : 1f, vt ? -1f : 1f, w / 2f, h / 2f);
+                canvas.drawBitmap(b, null, dst, null);
+                canvas.restore();
+            }
+        }
     }
 
     private final Context ctx;
@@ -131,18 +184,8 @@ public class CameraOverlay {
     // ---------------------------------------------------------------- 镜像
 
     private void applyMirror(Side s) {
-        if (s.texture == null) return;
-        int w = s.texture.getWidth(), hh = s.texture.getHeight();
-        String mode = s.mirror == null ? "h" : s.mirror;
-        boolean hz = mode.contains("h");
-        boolean vt = mode.contains("v");
-        if ((!hz && !vt) || w <= 0 || hh <= 0) {
-            s.texture.setTransform(null);
-            return;
-        }
-        Matrix m = new Matrix();
-        m.setScale(hz ? -1f : 1f, vt ? -1f : 1f, w / 2f, hh / 2f);
-        s.texture.setTransform(m);
+        final CameraView v = s.view;
+        if (v != null) v.invalidate();
     }
 
     public void setMirrorModes(final String leftMode, final String rightMode) {
@@ -164,47 +207,12 @@ public class CameraOverlay {
         s.root = new FrameLayout(ctx);
         s.root.setBackgroundColor(0xFF000000);
 
-        s.texture = new TextureView(ctx);
-        s.texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
-            @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int hh) {
-                s.surface = new Surface(st);
-                s.surfaceReady = true;
-                s.renderedFrames = 0;
-                applyMirror(s);
-                Log.i(TAG, "texture available side=" + s.idx + " " + w + "x" + hh);
-                if (s.player == null || !s.player.isPlaying()) startPlayer(s, true);
-            }
-            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int hh) {
-                applyMirror(s);
-            }
-            @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
-                s.surfaceReady = false;
-                s.renderedFrames = 0;
-                s.pendingShow = false;
-                final Surface old = s.surface;
-                final Q07RtspPlayer oldPlayer = s.player;
-                s.surface = null;
-                s.player = null;
-                new Thread(() -> {
-                    try { if (oldPlayer != null) oldPlayer.stop(); } catch (Throwable ignored) {}
-                    try { if (old != null) old.release(); } catch (Throwable ignored) {}
-                }, "q07-cam-stop").start();
-                return true;
-            }
-            @Override public void onSurfaceTextureUpdated(SurfaceTexture st) {
-                s.renderedFrames++;
-                // 未预连的一路（左补盲）/隐藏预连：等 TextureView 真正收到第一帧画面更新后再显形，
-                // 否则打灯瞬间会先显示纯黑窗口或旧画面。
-                if (s.pendingShow) {
-                    s.pendingShow = false;
-                    applyShown(s);
-                }
-            }
-        });
-        s.root.addView(s.texture, new FrameLayout.LayoutParams(
+        final CameraView view = new CameraView(ctx, s);
+        s.view = view;
+        s.root.addView(view, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        s.texture.setOnTouchListener(new View.OnTouchListener() {
+        view.setOnTouchListener(new View.OnTouchListener() {
             float lastX, lastY;
 
             @Override
@@ -306,8 +314,6 @@ public class CameraOverlay {
         if (s.added) return;
         ensure(s);
         try {
-            // 隐藏窗口直接保持显示尺寸 camW×camH（alpha 极低），
-            // 打灯 show/hide 只切 alpha，不再 resize SurfaceTexture，避免首帧重新等待
             s.lp = new WindowManager.LayoutParams(
                     HIDDEN_W, HIDDEN_H,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -323,6 +329,7 @@ public class CameraOverlay {
             wm.addView(s.root, s.lp);
             s.added = true;
             ensureHealthCheck();
+            startPlayer(s, true);
             Log.i(TAG, "camera window added side=" + s.idx);
         } catch (Throwable t) {
             Log.e(TAG, "addWindow side=" + s.idx, t);
@@ -331,39 +338,180 @@ public class CameraOverlay {
 
     private void removeWindow(Side s) {
         final Q07RtspPlayer oldPlayer = s.player;
-        final Surface oldSurface = s.surface;
         s.player = null;
-        s.surface = null;
-        s.surfaceReady = false;
-        new Thread(() -> {
-            try { if (oldPlayer != null) oldPlayer.stop(); } catch (Throwable ignored) {}
-            try { if (oldSurface != null) oldSurface.release(); } catch (Throwable ignored) {}
-        }, "q07-cam-stop").start();
-        try {
-            if (s.added && s.root != null) wm.removeView(s.root);
-        } catch (Throwable ignored) {}
         s.added = false;
         s.visible = false;
         s.renderedFrames = 0;
         s.lastStartAt = 0;
         s.starting = false;
         s.pendingShow = false;
+        s.captureActive = false;
+        // 先失活并关闭 ImageReader（不停顿主线程：只置空+close，帧线程自行退出）
+        closeOutput(s);
+        new Thread(() -> {
+            try { if (oldPlayer != null) oldPlayer.stop(); } catch (Throwable ignored) {}
+        }, "q07-cam-stop").start();
+        try {
+            if (s.root != null) wm.removeView(s.root);
+        } catch (Throwable ignored) {}
         s.root = null;
-        s.texture = null;
+        s.view = null;
         s.closeBtn = null;
         s.resizeBtn = null;
         s.lp = null;
-        s.captureActive = false;
     }
+
+    // ---------------------------------------------------------------- ImageReader 输出
+
+    private void closeOutput(Side s) {
+        ImageReader r;
+        HandlerThread ht;
+        synchronized (s.outputLock) {
+            r = s.reader;
+            s.reader = null;
+            ht = s.frameThread;
+            s.frameThread = null;
+            s.frameHandler = null;
+        }
+        if (r != null) {
+            try { r.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
+            try { r.close(); } catch (Throwable ignored) {}
+        }
+        if (ht != null) {
+            try { ht.quitSafely(); } catch (Throwable ignored) {}
+        }
+        synchronized (s.frameLock) {
+            s.frontBitmap = null;
+            s.backBitmap = null;
+        }
+    }
+
+    private static void closeResources(ImageReader r, HandlerThread ht) {
+        if (r != null) {
+            try { r.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
+            try { r.close(); } catch (Throwable ignored) {}
+        }
+        if (ht != null) {
+            try { ht.quitSafely(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Q07RtspPlayer 解析到 SPS 后回调：创建 ImageReader 作为解码输出。 */
+    private Surface openOutput(Side s, int decW, int decH) {
+        closeOutput(s);
+        if (!s.added) return null;
+        int outW = decW, outH = decH;
+        if (decW > MAX_OUT_W) {
+            outW = MAX_OUT_W;
+            outH = Math.max(2, Math.round(decH * (float) MAX_OUT_W / decW));
+        }
+        Bitmap front, back;
+        HandlerThread ht;
+        ImageReader reader;
+        try {
+            front = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+            back = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+            ht = new HandlerThread("q07-cam-frame-" + s.idx);
+            ht.start();
+            Handler fh = new Handler(ht.getLooper());
+            reader = ImageReader.newInstance(decW, decH, ImageFormat.YUV_420_888, 2);
+            final int fw = outW, fhgt = outH;
+            reader.setOnImageAvailableListener(r -> onImageAvailable(s, r), fh);
+            synchronized (s.outputLock) {
+                if (!s.added) {
+                    closeResources(reader, ht);
+                    return null;
+                }
+                synchronized (s.frameLock) {
+                    s.outW = fw;
+                    s.outH = fhgt;
+                    s.frontBitmap = front;
+                    s.backBitmap = back;
+                    s.renderedFrames = 0;
+                }
+                s.reader = reader;
+                s.frameThread = ht;
+                s.frameHandler = fh;
+            }
+            Log.i(TAG, "camera output side=" + s.idx + " decode=" + decW + "x" + decH
+                    + " convert=" + outW + "x" + outH + " yuv=" + CameraYuv.load());
+            return reader.getSurface();
+        } catch (Throwable t) {
+            Log.e(TAG, "openOutput side=" + s.idx + ": " + t);
+            return null;
+        }
+    }
+
+    private void onImageAvailable(Side s, ImageReader reader) {
+        if (s.reader != reader) return;
+        Image img = null;
+        try {
+            img = reader.acquireLatestImage();
+        } catch (Throwable t) {
+            return;
+        }
+        if (img == null) return;
+        try {
+            if (s.reader != reader || !s.added) return;
+            if (!needRender(s)) return;
+            Image.Plane[] planes = img.getPlanes();
+            if (planes == null || planes.length < 3) return;
+            Image.Plane yp = planes[0], up = planes[1], vp = planes[2];
+            ByteBuffer yb = yp.getBuffer(), ub = up.getBuffer(), vb = vp.getBuffer();
+            int w = img.getWidth(), hh = img.getHeight();
+            Bitmap back;
+            synchronized (s.frameLock) {
+                back = s.backBitmap;
+                if (back == null) return;
+            }
+            if (!CameraYuv.convert(back,
+                    yb, yp.getRowStride(), yp.getPixelStride(),
+                    ub, up.getRowStride(), up.getPixelStride(),
+                    vb, vp.getRowStride(), vp.getPixelStride(),
+                    w, hh)) {
+                return;
+            }
+            // AndroidBitmap lock/unlock 后 HWUI 纹理缓存需要 generationId 变化才会重传；
+            // 用 setPixels 回写一个像素触发 notifyPixelsChanged，避免悬浮窗显示旧帧。
+            try {
+                int[] one = s.bumpPixel;
+                one[0] = back.getPixel(0, 0);
+                back.setPixels(one, 0, 1, 0, 0, 1, 1);
+            } catch (Throwable ignored) {}
+            synchronized (s.frameLock) {
+                if (s.reader != reader || s.backBitmap == null) return;
+                Bitmap oldFront = s.frontBitmap;
+                s.frontBitmap = back;
+                s.backBitmap = oldFront;
+                s.renderedFrames++;
+            }
+            if (s.pendingShow || s.visible) {
+                final CameraView v = s.view;
+                if (v != null) {
+                    h.post(() -> {
+                        if (s.pendingShow) {
+                            applyShown(s);
+                        } else if (s.visible && s.view == v) {
+                            v.invalidate();
+                        }
+                    });
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "onImage side=" + s.idx + ": " + t);
+        } finally {
+            try { img.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    // ---------------------------------------------------------------- 播放器
 
     private void startPlayer(final Side s) {
         startPlayer(s, false);
     }
 
     private void startPlayer(final Side s, boolean force) {
-        if (!s.surfaceReady) return;
-        final Surface surf = s.surface;
-        if (surf == null) return;
+        if (!s.added) return;
         if (s.starting) return;
         if (!force && s.player != null) return;
         s.starting = true;
@@ -375,20 +523,18 @@ public class CameraOverlay {
                 if (old != null) {
                     try { old.stop(); } catch (Throwable ignored) {}
                 }
-                if (!s.added || !s.surfaceReady || s.surface != surf) return;
+                if (!s.added) return;
                 Q07RtspPlayer p = new Q07RtspPlayer(ctx, urlOf(s.idx));
                 s.player = p;
-                // 隐藏预连不画帧：只解码/保活，省掉 TextureView 合成、RenderThread 和 HWC 刷新；
-                // 打灯/抓帧时再打开，下一帧（~33ms）就会出画。
+                // 隐藏预连不渲染：releaseOutputBuffer(idx,false) 丢输出，不解到 ImageReader，
+                // 省掉转换/绘制；打灯或抓帧时切 true，下一帧（~33ms）就出图。
                 p.setRender(needRender(s));
-                // 隐藏预连只保留约 2fps 抽帧（30/15）作为“已有画面”保活；
-                // 真正打灯显示/抓帧时再全速渲染并等一张新的全分辨率首帧。
-                p.setHiddenPreviewEvery(15);
-                p.start(surf);
-                if (!p.isPlaying() || s.player != p || s.surface != surf) {
+                p.start((w, hh) -> openOutput(s, w, hh));
+                if (!p.isPlaying() || s.player != p || !s.added) {
                     Log.w(TAG, "camera start failed side=" + s.idx);
                     try { p.stop(); } catch (Throwable ignored) {}
                     if (s.player == p) s.player = null;
+                    closeOutput(s);
                 } else {
                     Log.i(TAG, "camera start side=" + s.idx);
                 }
@@ -423,7 +569,7 @@ public class CameraOverlay {
     }
 
     private void checkSideHealth(Side s, long now) {
-        if (!s.added || !s.surfaceReady || s.starting) return;
+        if (!s.added || s.starting) return;
         if (s.player == null) {
             if (now - s.lastStartAt > 1200) {
                 Log.i(TAG, "camera retry start side=" + s.idx);
@@ -518,7 +664,8 @@ public class CameraOverlay {
             if (s.resizeBtn != null) s.resizeBtn.setVisibility(View.VISIBLE);
             if (s.added) wm.updateViewLayout(s.root, s.lp);
             applyMirror(s);
-            Log.i(TAG, "camera shown side=" + s.idx + " " + camW + "x" + camH + " at " + camX + "," + camY);
+            Log.i(TAG, "camera shown side=" + s.idx + " " + camW + "x" + camH
+                    + " at " + camX + "," + camY);
         } catch (Throwable t) {
             Log.e(TAG, "applyShown side=" + s.idx, t);
         }
@@ -573,8 +720,7 @@ public class CameraOverlay {
         if (s.visible) {
             applyShown(s);
         } else {
-            // 隐藏预连只做低频抽帧：先按全尺寸极低 alpha 隐藏，打开全速解码输出，
-            // 等 TextureView 收到一张新的全分辨率首帧再显形，保证不黑屏/不闪旧图。
+            // 先全尺寸极低 alpha 隐藏，打开解码输出，等后台转出第一帧再显形。
             prepareFullHidden(s);
             s.pendingShow = true;
             syncRender(s);
@@ -621,11 +767,7 @@ public class CameraOverlay {
 
     // ---------------------------------------------------------------- HUD 抓帧复用
 
-    /**
-     * HUD 推画面时复用这一侧的隐藏 TextureView：
-     * 确保窗口/解码器存在，并把隐藏窗口临时放大到 w×h（提高 getBitmap 抓到的有效分辨率）。
-     */
-    /** Prewarm a side for HUD composite without showing it: start player and wait for rendered frame. */
+    /** 预热一侧用于 HUD 合成：启动解码并等第一帧转换完成，但不显示窗口。 */
     public void warmCapture(final int sideIdx) {
         h.post(() -> {
             try {
@@ -640,34 +782,26 @@ public class CameraOverlay {
         });
     }
 
+    /**
+     * HUD 推画面开始：标记抓帧并确保解码器/输出就绪。
+     * 参数据 w/h 保留只为兼容旧调用，输出分辨率由 ImageReader 路径固定（≤960×540）。
+     */
     public void captureBoost(final int sideIdx, final int w, final int hh) {
         h.post(() -> {
             try {
                 Side s = side(sideIdx);
                 s.captureActive = true;
-                if (s.root == null || !s.added) addWindow(s);
-                if (s.player == null && s.surfaceReady) startPlayer(s);
-                if (s.added && !s.visible && s.lp != null) {
-                    // 抓帧需要足够分辨率，临时放大隐藏窗口；captureRelease 再缩回 64×36
-                    int bw = Math.max(64, Math.min(1920, w));
-                    int bh = Math.max(64, Math.min(1200, hh));
-                    s.lp.width = bw;
-                    s.lp.height = bh;
-                    s.lp.x = camX;
-                    s.lp.y = camY;
-                    s.lp.alpha = HIDDEN_ALPHA;
-                    if (s.root != null) wm.updateViewLayout(s.root, s.lp);
-                    s.renderedFrames = 0;   // 等一张新分辨率下的帧再抓
-                }
+                ensureSideStart(s);
+                if (s.added && !s.visible && !s.pendingShow) applyHidden(s);
                 syncRender(s);
-                Log.i(TAG, "captureBoost side=" + sideIdx + " " + w + "x" + hh);
+                Log.i(TAG, "captureBoost side=" + sideIdx + " (requested " + w + "x" + hh + ")");
             } catch (Throwable t) {
                 Log.e(TAG, "captureBoost", t);
             }
         });
     }
 
-    /** HUD 推画面结束：隐藏窗口恢复成 64×36 小尺寸并停止绘制。 */
+    /** HUD 推画面结束：停止为抓帧转换新帧。 */
     public void captureRelease(final int sideIdx) {
         h.post(() -> {
             Side s = side(sideIdx);
@@ -686,19 +820,36 @@ public class CameraOverlay {
         });
     }
 
-    /** 该侧 TextureView 是否已经真正渲染过至少一帧（不是刚创建时的空黑层）。 */
+    /**
+     * 把该侧最新一帧画进调用方复用的 dst Bitmap（纯 CPU 软件绘制，任意线程可调用）。
+     * 替代 TextureView.getBitmap()：没有 GPU→CPU 同步回读，也不需要主线程。
+     */
+    public Bitmap captureFrame(int sideIdx, Bitmap dst) {
+        if (dst == null) return null;
+        Side s = side(sideIdx);
+        synchronized (s.frameLock) {
+            Bitmap src = s.frontBitmap;
+            if (src == null) return null;
+            try {
+                Canvas c = new Canvas(dst);
+                s.captureDst.set(0, 0, dst.getWidth(), dst.getHeight());
+                c.drawBitmap(src, null, s.captureDst, s.capturePaint);
+                return dst;
+            } catch (Throwable t) {
+                Log.w(TAG, "captureFrame side=" + sideIdx + ": " + t);
+                return null;
+            }
+        }
+    }
+
+    /** 该侧是否已经转换出至少一帧真实画面。 */
     public boolean hasRenderedFrame(int sideIdx) {
         return side(sideIdx).renderedFrames > 0;
     }
 
-    /** 该侧已渲染帧计数，用于抓帧时只在解码器出新帧后调用 getBitmap。 */
+    /** 该侧已转换帧计数，用于抓帧时只在解码器出新帧后取图。 */
     public long renderedFrames(int sideIdx) {
         return side(sideIdx).renderedFrames;
-    }
-
-    /** 取该侧 TextureView（须在主线程调用）。 */
-    public TextureView textureOf(int sideIdx) {
-        return side(sideIdx).texture;
     }
 
     public void release() {

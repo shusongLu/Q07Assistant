@@ -180,11 +180,24 @@ public class Q07RtspPlayer {
     public long lastRecv() { return lastRecvAt; }
     public boolean isPlaying() { return playing; }
 
+    /** 解码输出目标工厂：解析到 SPS 拿到真实分辨率后再创建 Surface（ImageReader）。 */
+    public interface OutputFactory {
+        Surface create(int width, int height);
+    }
+
     // ---------------------------------------------------------------- 生命周期
 
     public synchronized void start(Surface surface) {
+        startLocked(surface, null);
+    }
+
+    public synchronized void start(OutputFactory factory) {
+        startLocked(null, factory);
+    }
+
+    private void startLocked(Surface givenSurface, OutputFactory factory) {
         try {
-            this.surface = surface;
+            this.surface = givenSurface;
             running = true;
             frameCount = 0;
             vps = sps = pps = null;
@@ -203,6 +216,20 @@ public class Q07RtspPlayer {
 
             String sdp = rtsp("DESCRIBE", base, "Accept: application/sdp");
             parseSdp(sdp);
+
+            int[] dims = parseHevcSpsDimensions(sps);
+            if (dims != null) {
+                width = dims[0];
+                height = dims[1];
+                Log.i(TAG, "SPS 分辨率 = " + width + "x" + height);
+            } else {
+                Log.w(TAG, "SPS 分辨率解析失败，按默认 " + width + "x" + height);
+            }
+            if (factory != null) {
+                Surface out = factory.create(width, height);
+                if (out == null) throw new IOException("输出 Surface 创建失败");
+                this.surface = out;
+            }
 
             rtpSock = new DatagramSocket(0);
             bindToNetwork(net, rtpSock);
@@ -349,6 +376,7 @@ public class Q07RtspPlayer {
         cin = null;
         cout = null;
         releaseCodec();
+        surface = null;
         sessionId = null;
     }
 
@@ -468,6 +496,84 @@ public class Q07RtspPlayer {
             b[i] = (byte) Integer.parseInt(s.substring(i * 2, i * 2 + 2), 16);
         }
         return b;
+    }
+
+    /** 极简 H.265 SPS 解析：只取 pic_width_in_luma_samples / height，用于创建 ImageReader。 */
+    private static final class BitReader {
+        final byte[] d;
+        int bitPos;
+        BitReader(byte[] d) { this.d = d; }
+        int bits(int n) {
+            int v = 0;
+            for (int i = 0; i < n; i++) {
+                int idx = bitPos >> 3;
+                int bit = idx < d.length ? ((d[idx] >> (7 - (bitPos & 7))) & 1) : 0;
+                v = (v << 1) | bit;
+                bitPos++;
+            }
+            return v;
+        }
+        int ue() {
+            int zeros = 0;
+            while (bits(1) == 0) {
+                zeros++;
+                if (zeros > 31) return -1;
+            }
+            if (zeros == 0) return 0;
+            return ((1 << zeros) - 1) + bits(zeros);
+        }
+    }
+
+    static int[] parseHevcSpsDimensions(byte[] nal) {
+        try {
+            if (nal == null || nal.length < 8) return null;
+            int off = 0;
+            if (nal.length >= 5 && nal[0] == 0 && nal[1] == 0
+                    && (nal[2] == 1 || (nal[2] == 0 && nal[3] == 1))) {
+                off = nal[2] == 1 ? 3 : 4;
+            }
+            if (off + 2 >= nal.length) return null;
+            if (((nal[off] >> 1) & 0x3F) != 33) return null;   // SPS NAL
+            byte[] tmp = new byte[nal.length - off - 2];
+            int n = 0, zeros = 0;
+            for (int i = off + 2; i < nal.length; i++) {
+                int b = nal[i] & 0xFF;
+                if (zeros >= 2 && b == 3) { zeros = 0; continue; }  // 防竞争字节 00 00 03
+                tmp[n++] = (byte) b;
+                if (b == 0) zeros++; else zeros = 0;
+            }
+            byte[] rbsp = new byte[n];
+            System.arraycopy(tmp, 0, rbsp, 0, n);
+            BitReader br = new BitReader(rbsp);
+            br.bits(4);          // sps_video_parameter_set_id
+            int maxSub = br.bits(3);  // sps_max_sub_layers_minus1
+            br.bits(1);          // sps_temporal_id_nesting_flag
+            // profile_tier_level(1, maxSub): general profile 44 + constraint 44 + level 8
+            br.bits(88);
+            br.bits(8);
+            boolean[] subP = new boolean[maxSub], subL = new boolean[maxSub];
+            for (int i = 0; i < maxSub; i++) {
+                subP[i] = br.bits(1) != 0;
+                subL[i] = br.bits(1) != 0;
+            }
+            if (maxSub > 0) {
+                for (int i = maxSub; i < 8; i++) br.bits(2);
+            }
+            for (int i = 0; i < maxSub; i++) {
+                if (subP[i]) br.bits(88);
+                if (subL[i]) br.bits(8);
+            }
+            br.ue();             // sps_seq_parameter_set_id
+            int chroma = br.ue();
+            if (chroma < 0) return null;
+            if (chroma == 3) br.bits(1);   // separate_colour_plane_flag
+            int w = br.ue();
+            int h = br.ue();
+            if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return null;
+            return new int[]{w, h};
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     // ---------------------------------------------------------------- RTP 收流 + 拆包
@@ -685,6 +791,14 @@ public class Q07RtspPlayer {
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             while (true) {
                 int idx = codec.dequeueOutputBuffer(info, 0);
+                if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    try {
+                        MediaFormat of = codec.getOutputFormat();
+                        Log.i(TAG, "decoder output " + of.getInteger("width")
+                                + "x" + of.getInteger("height"));
+                    } catch (Throwable ignored) {}
+                    continue;
+                }
                 if (idx < 0) return;
                 boolean drew = renderOutput;
                 if (!drew) {

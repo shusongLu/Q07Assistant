@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Q07 车机助手</string>
+    <string name="camera_viewer_title">查看摄像头</string>
     <string name="q07_a11y_desc">Q07 车机助手：常驻后台，保证悬浮窗与侧摄像头在解锁亮屏后自动恢复。</string>
 </resources>

@@ -15,7 +15,6 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Base64;
 import android.util.Log;
-import android.view.TextureView;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -26,6 +25,7 @@ import java.nio.ByteBuffer;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.locks.LockSupport;
 
 /**
@@ -43,7 +43,7 @@ final class HudTestPush {
     private static final String WS_HOST = "172.16.119.2";
     private static final int WS_PORT = 10002;
     private static final int CAP_W = 640, CAP_H = 360;
-    private static final int CAM_CAPTURE_FPS = 60;
+    private static final int CAM_CAPTURE_FPS = 30;
     static final SecureRandom RND = new SecureRandom();
 
     static void setBrightness(float b) {
@@ -93,6 +93,8 @@ final class HudTestPush {
     }
 
     private void publishPreview(byte[] frame, int w, int h) {
+        FrameListener l = frameListener;
+        if (l == null) return;   // 没有预览页订阅就不复制整帧，省 GC
         long now = System.nanoTime();
         if (now - lastPreviewAtNs < 120_000_000L) return;
         lastPreviewAtNs = now;
@@ -101,8 +103,7 @@ final class HudTestPush {
             lastPreviewFrame = copy;
             lastPreviewW = w;
             lastPreviewH = h;
-            FrameListener l = frameListener;
-            if (l != null) l.onFrame(copy, w, h);
+            l.onFrame(copy, w, h);
         } catch (Throwable ignored) {
         }
     }
@@ -192,9 +193,15 @@ final class HudTestPush {
     private volatile Thread thread;
     private volatile Thread encThread;
     private volatile Socket socket;
-    private volatile TextureView texture;
     private volatile byte[] camFrame;
     private volatile long camSeq;
+    /** 编码线程 → 发送线程的新帧引用；data 缓冲由编码线程循环复用（ring），seq 用于判断新帧。 */
+    private static final class CamPacket {
+        final byte[] data;
+        final long seq;
+        CamPacket(byte[] data, long seq) { this.data = data; this.seq = seq; }
+    }
+    private volatile CamPacket camPacket;
     private volatile long capTsNs, camFrameCapNs, camFrameEncNs;
     private long latCap2EncNs, latEnc2SendNs, latWriteNs, latCount;
     private volatile long encFrames;
@@ -401,6 +408,7 @@ final class HudTestPush {
             long winNew = newFrames;
             byte[] lastFrame = null;
             byte[] lastSentCam = null;
+            CamPacket lastSentPacket = null;
             long nextAllowedNs = 0;
             String statPrefix = "运行中  [" + srcName() + "] " + w + "x" + h + " @" + fps + "fps  ";
 
@@ -422,8 +430,8 @@ final class HudTestPush {
                 } else {
                     // 摄像头源：有新帧就立刻发（不再按高 FPS 重复旧帧把发送队列堆满），
                     // 只按配置 FPS 做上限节流；有更新帧时直接取最新一帧，降低端到端延迟。
-                    byte[] cand = camFrame;
-                    if (cand == null || cand == lastSentCam) {
+                    CamPacket pkt = camPacket;
+                    if (pkt == null || pkt == lastSentPacket) {
                         LockSupport.parkNanos(2_000_000L);
                         continue;
                     }
@@ -433,8 +441,9 @@ final class HudTestPush {
                         continue;
                     }
                     if (!running) break;
-                    payload = cand;
-                    lastSentCam = cand;
+                    payload = pkt.data;
+                    lastSentPacket = pkt;
+                    lastSentCam = payload;
                     nextAllowedNs = now + 1_000_000_000L / Math.max(1, fps);
                 }
                 long sendStartNs = 0, fCapNs = 0, fEncNs = 0;
@@ -545,7 +554,6 @@ final class HudTestPush {
         main.post(() -> {
             try {
                 if (camera != null) camera.captureBoost(side, capW, capH);
-                texture = camera == null ? null : camera.textureOf(side);
             } catch (Throwable t) {
                 Log.w(TAG, "captureBoost: " + t);
             }
@@ -565,24 +573,22 @@ final class HudTestPush {
         if (!running) return;
         long t0 = SystemClock.uptimeMillis();
         try {
-            // 编码队列满时跳过这次抓帧；复用固定 Bitmap 缓冲，避免 60fps 反复分配大对象
-            if (encQueue.remainingCapacity() > 0) {
-                TextureView tv = texture;
-                // 未预连的一路（左补盲）刚建窗口时 TextureView 还是空黑层，必须等真正的首帧渲染后再抓，
+            // 编码队列满时跳过这次抓帧；复用固定 Bitmap 缓冲，避免反复分配大对象
+            if (encQueue.remainingCapacity() > 0 && camera != null) {
+                // 未预连的一路（左补盲）刚启动时还没有转换帧，必须等真正的首帧再抓，
                 // 否则会先编码发送一帧黑图，导致 HUD 压制 SR 后先黑一下才出画面。
-                long rendered = camera == null ? -1 : camera.renderedFrames(sideId());
-                boolean frameReady = camera == null || rendered > 0;
-                boolean newRendered = camera == null || rendered != lastCapturedRendered;
-                if (frameReady && newRendered && tv != null && tv.isAvailable()) {
+                long rendered = camera.renderedFrames(sideId());
+                boolean frameReady = rendered > 0;
+                boolean newRendered = rendered != lastCapturedRendered;
+                if (frameReady && newRendered) {
                     Bitmap bmp = CAPTURE_POOL.poll();
                     if (bmp != null) {
                         long g0 = System.nanoTime();
                         Bitmap out = null;
                         try {
-                            out = tv.getBitmap(bmp);
+                            out = camera.captureFrame(sideId(), bmp);
                         } catch (Throwable t) {
-                            Log.w(TAG, "getBitmap: " + t + " view=" + tv.getWidth() + "x" + tv.getHeight()
-                                    + " bmp=" + bmp.getWidth() + "x" + bmp.getHeight());
+                            Log.w(TAG, "captureFrame: " + t);
                         }
                         long g1 = System.nanoTime();
                         if (out != null) {
@@ -628,6 +634,11 @@ final class HudTestPush {
         byte[] pixelArr = null;
         int rowBytes = 0;
         int[] strip = null, prevStrip = null;
+        // 帧缓冲循环复用：原来每帧 new byte[6+W*H*2]（~200-380KB）在 30fps 下持续制造大量垃圾。
+        final byte[][] frameRing = new byte[4][];
+        int frameRingIdx = 0;
+        final Rect srcRect = new Rect();
+        final RectF dstRect = new RectF();
         lastCapLogNs = System.nanoTime();
         lastCapLogCount = capFrames;
         lastNewLogCount = newFrames;
@@ -679,7 +690,7 @@ final class HudTestPush {
                     }
                     newFrames++;
                     System.arraycopy(strip, 0, prevStrip, 0, strip.length);
-                    Rect srcRect = new Rect(0, 0, sw, sh);
+                    srcRect.set(0, 0, sw, sh);
                     // 保持相机原始比例：完整显示（目标比例不同时上下/左右留黑边），不拉伸
                     float srcAspect = (float) sw / sh;
                     float dstAspect = (float) outW / outH;
@@ -692,7 +703,7 @@ final class HudTestPush {
                         dw = outH * srcAspect;
                     }
                     float dx = (outW - dw) / 2f, dy = (outH - dh) / 2f;
-                    RectF dstRect = new RectF(dx, dy, dx + dw, dy + dh);
+                    dstRect.set(dx, dy, dx + dw, dy + dh);
                     c.drawColor(Color.BLACK);
                     if (mirrorH) {
                         c.save();
@@ -708,13 +719,18 @@ final class HudTestPush {
                     pixelBuf.rewind();
                     dst.copyPixelsToBuffer(pixelBuf);
                     int outRowBytes = outW * 2;
-                    byte[] frame = new byte[6 + outRowBytes * outH];
-                    frame[0] = 0x7F;
-                    frame[1] = 0x03;
-                    frame[2] = (byte) (outW & 0xFF);
-                    frame[3] = (byte) ((outW >> 8) & 0xFF);
-                    frame[4] = (byte) (outH & 0xFF);
-                    frame[5] = (byte) ((outH >> 8) & 0xFF);
+                    byte[] frame = frameRing[frameRingIdx];
+                    if (frame == null) {
+                        frame = new byte[6 + outRowBytes * outH];
+                        frame[0] = 0x7F;
+                        frame[1] = 0x03;
+                        frame[2] = (byte) (outW & 0xFF);
+                        frame[3] = (byte) ((outW >> 8) & 0xFF);
+                        frame[4] = (byte) (outH & 0xFF);
+                        frame[5] = (byte) ((outH >> 8) & 0xFF);
+                        frameRing[frameRingIdx] = frame;
+                    }
+                    frameRingIdx = (frameRingIdx + 1) & 3;
                     int fp = 6;
                     for (int y = outH - 1; y >= 0; y--) {
                         System.arraycopy(pixelArr, y * rowBytes, frame, fp, outRowBytes);
@@ -725,6 +741,7 @@ final class HudTestPush {
                     camFrameEncNs = System.nanoTime();
                     camFrame = frame;
                     camSeq++;
+                    camPacket = new CamPacket(frame, camSeq);
                     encFrames++;
                     if (first) {
                         Log.i(TAG, "first camera frame encoded (cmd=3) " + outW + "x" + outH
@@ -809,6 +826,8 @@ final class HudTestPush {
         Paint camPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
         float appliedGain = -1f;
         int[] strip = null, prevStrip = null;
+        final Rect srcRect = new Rect();
+        final RectF dstRect = new RectF();
         long lastLaneSeq = -1;
         boolean cameraReady = false;
         boolean dirty = false;
@@ -867,7 +886,7 @@ final class HudTestPush {
                                 }
                             }
                             cc.drawColor(Color.BLACK);
-                            Rect srcRect = new Rect(0, 0, sw, sh);
+                            srcRect.set(0, 0, sw, sh);
                             float srcAspect = (float) sw / sh;
                             float dstAspect = (float) camW / camH;
                             float dw, dh;
@@ -879,7 +898,7 @@ final class HudTestPush {
                                 dw = camH * srcAspect;
                             }
                             float dx = (camW - dw) / 2f, dy = (camH - dh) / 2f;
-                            RectF dstRect = new RectF(dx, dy, dx + dw, dy + dh);
+                            dstRect.set(dx, dy, dx + dw, dy + dh);
                             if (mirrorH) {
                                 cc.save();
                                 cc.scale(-1f, 1f, camW / 2f, camH / 2f);
@@ -925,6 +944,8 @@ final class HudTestPush {
                         encFrames++;
                         camFrameEncNs = sendEnd;
                         camFrame = frame;
+                        camSeq++;
+                        camPacket = new CamPacket(frame, camSeq);
                         didSend = true;
                         if (sent == 1) {
                             Log.i(TAG, "first composite frame sent " + outW + "x" + outH
@@ -1123,16 +1144,15 @@ final class HudTestPush {
                 tx[pos++] = (byte) (((long) payloadLen >> (8 * i)) & 0xFF);
             }
         }
-        long rnd = RND.nextLong();
+        // WS 掩码只需要不可预测，ThreadLocalRandom 比 SecureRandom 快且不分配数组。
+        int rnd = ThreadLocalRandom.current().nextInt();
         byte m0 = (byte) rnd, m1 = (byte) (rnd >> 8), m2 = (byte) (rnd >> 16), m3 = (byte) (rnd >> 24);
-        byte[] mask = {m0, m1, m2, m3};
         tx[pos++] = m0;
         tx[pos++] = m1;
         tx[pos++] = m2;
         tx[pos++] = m3;
         int n = payload.length;
-        int mask32 = (m0 & 0xFF) | ((m1 & 0xFF) << 8)
-                | ((m2 & 0xFF) << 16) | ((m3 & 0xFF) << 24);
+        int mask32 = rnd;
         int i = 0;
         for (; i + 4 <= n; i += 4) {
             int v = (payload[i] & 0xFF)
@@ -1147,7 +1167,8 @@ final class HudTestPush {
             tx[p + 3] = (byte) (v >>> 24);
         }
         for (; i < n; i++) {
-            tx[pos + i] = (byte) (payload[i] ^ mask[i & 3]);
+            int sh = (i & 3) << 3;
+            tx[pos + i] = (byte) (payload[i] ^ ((mask32 >>> sh) & 0xFF));
         }
         int total = pos + n;
         out.write(tx, 0, total);

@@ -10,6 +10,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <uses-permission android:name="android.permission.CAMERA" />
 
     <!-- Android 11+ 包可见性：插件需要列桌面应用 / 绑定导航与 CA 服务 -->
     <queries>
@@ -45,6 +46,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name="com.lushu.q07shell.CameraListActivity"
+            android:exported="false"
+            android:label="@string/camera_viewer_title"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="screenSize|orientation|keyboardHidden|uiMode"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
 
         <!-- 壳内嵌版：插件本体打包在 assets/plugin.dex + soa*.dex + api-model.json -->
         <service
