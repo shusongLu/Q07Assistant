@@ -138,6 +138,7 @@ public class Q07Plugin implements Plugin {
     }
 
     private static final String[] TABS = {"数据", "接口", "悬浮窗", "摄像头", "副驾屏", "HUD", "自定义音效", "设置"};
+    private static final String[] TAB_IDS = {"data", "api", "panel", "camera", "passenger", "hud", "sound", "settings"};
     private static final String THEME_SYSTEM = "system", THEME_DARK = "dark", THEME_LIGHT = "light";
 
     private Host host;
@@ -1203,6 +1204,7 @@ public class Q07Plugin implements Plugin {
     private Button mkButton(String text, boolean primary) {
         Button b = new Button(ctx);
         b.setText(text);
+        b.setContentDescription("dbg:btn:" + text);
         b.setAllCaps(false);
         b.setTextSize(14 * SCALE);
         b.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1408,6 +1410,7 @@ public class Q07Plugin implements Plugin {
         tabBar.setPadding(dp(8), dp(4), dp(8), dp(8));
         for (int idx : new int[]{0, 2, 3, 4, 5, 6, 1, 7}) {
             TextView t = tv(TABS[idx], 16, cSub, false);
+            t.setContentDescription("dbg:tab:" + TAB_IDS[idx]);
             t.setGravity(side ? Gravity.START | Gravity.CENTER_VERTICAL : Gravity.CENTER);
             t.setCompoundDrawables(symbol(idx, cSub, 21), null, null, null);
             t.setCompoundDrawablePadding(dp(8));
@@ -3504,18 +3507,55 @@ public class Q07Plugin implements Plugin {
     private void buildCameraPage(LinearLayout page) {
         LinearLayout viewer = card("查看摄像头");
         note(viewer, "Camera2 共 6 路：0 / 1 / 2 / 3 / 8 / 9；DMS 常占用 8/9，WisdomId 常占用 3，系统相机常占用 1。"
-                + "点开后逐路预览，占用或不可用会显示原因。EVS 车外环视 4 路走独立通道。");
-        viewer.addView(primary("打开摄像头列表", v -> {
+                + "点开后逐路预览，占用或不可用会显示原因；AVM 原始鱼眼 4 路在摄像头列表页实时查看。");
+        Button openCameraList = primary("打开摄像头列表", v -> {
             try {
                 Intent it = new Intent();
                 it.setClassName(ctx, "com.lushu.q07shell.CameraListActivity");
-                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                 ctx.startActivity(it);
             } catch (Throwable t) {
                 toast("打开摄像头列表失败：" + t);
             }
-        }));
+        });
+        openCameraList.setContentDescription("dbg:open-camera-list");
+        viewer.addView(openCameraList);
         page.addView(viewer);
+
+        LinearLayout srcCard = card("补盲摄像头来源");
+        note(srcCard, "全景影像摄像头：使用行车记录仪 DVR 流，自动裁剪底部时间 / 车速 / 图标等 OSD 信息。"
+                + "盲区摄像头：使用原左右侧 RTSP 摄像头。切换后会重建两侧取流与预连。");
+        final String[] srcKeys = {CameraOverlay.SOURCE_PANORAMA, CameraOverlay.SOURCE_BLIND};
+        final String[] srcLabels = {"全景影像摄像头（默认）", "盲区摄像头"};
+        final String curSrc = cameraSource();
+        RadioGroup srcGroup = new RadioGroup(ctx);
+        srcGroup.setOrientation(RadioGroup.VERTICAL);
+        for (int i = 0; i < srcKeys.length; i++) {
+            RadioButton rb = radio(srcLabels[i], i, srcKeys[i].equals(curSrc));
+            rb.setTag(srcKeys[i]);
+            srcGroup.addView(rb, new RadioGroup.LayoutParams(-1, -2));
+        }
+        srcGroup.setOnCheckedChangeListener((g, id) -> {
+            RadioButton rb = g.findViewById(id);
+            if (rb == null) return;
+            String val = String.valueOf(rb.getTag());
+            if (val.equals(cameraSource())) return;
+            sp.edit().putString(CameraOverlay.PREF_SOURCE, val).apply();
+            Log.i(TAG, "camera source changed -> " + val);
+            if (hudAutoSide != 0) stopHudAutoStream(false);
+            if (HudTakeover.isRunning()) {
+                try { HudTakeover.setCameraSide(0); } catch (Throwable ignored) {}
+            }
+            camera.hide();
+            lastTurn = 0;
+            turnOffAt = 0;
+            camera.setSource(val);
+            if (!HudTestPush.isRunning()) camera.preconnect(preconnectMask());
+            handleTurn();
+        });
+        srcCard.addView(srcGroup);
+        page.addView(srcCard);
 
         LinearLayout sw = card("转向灯联动");
         swCamera = new Switch(ctx);
@@ -3629,7 +3669,8 @@ public class Q07Plugin implements Plugin {
         if (pageWidth >= dp(680)) mir.getLayoutParams().height = LinearLayout.LayoutParams.MATCH_PARENT;
 
         LinearLayout cam = card("侧摄像头预连");
-        deviceInfo(cam, "提前连接可缩短出画时间。未预连的一侧在打灯时需重新连接，可能短暂黑屏。");
+        deviceInfo(cam, "提前连接可缩短出画时间。未预连的一侧在打灯时需重新连接，可能短暂黑屏。"
+                + "全景影像摄像头来源为单路 DVR 流，双路预连会自动预连最近使用的一侧。");
         final String[] keys = {"both", "none", "left", "right"};
         final String[] labels = {"双路预连（推荐）",
                 "不预连", "只预连左侧", "只预连右侧"};
@@ -4054,6 +4095,12 @@ public class Q07Plugin implements Plugin {
     private boolean hudMirrorH(int side) {
         String m = sp.getString(side == CameraOverlay.SIDE_LEFT ? "mirror_left" : "mirror_right", "h");
         return m != null && m.contains("h");
+    }
+
+    private String cameraSource() {
+        String s = sp.getString(CameraOverlay.PREF_SOURCE, CameraOverlay.SOURCE_PANORAMA);
+        return CameraOverlay.SOURCE_BLIND.equals(s)
+                ? CameraOverlay.SOURCE_BLIND : CameraOverlay.SOURCE_PANORAMA;
     }
 
     private boolean cameraMasterOn() {

@@ -25,6 +25,8 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 
 import java.nio.ByteBuffer;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * 侧摄像头窗口（左右各一个，与 carapp 同款）：
@@ -46,8 +48,16 @@ public class CameraOverlay {
     public static final int SIDE_LEFT = 1;
     public static final int SIDE_RIGHT = 2;
 
+    public static final String SOURCE_PANORAMA = "panorama";
+    public static final String SOURCE_BLIND = "blind";
+    public static final String PREF_SOURCE = "camera_source";
+
     private static final String URL_LEFT = "rtsp://172.16.6.26:8888/lt";
     private static final String URL_RIGHT = "rtsp://172.16.6.26:8888/rt";
+
+    // DVR 1007 源：1280×720，底部约 10% 是时间/车速/档位等 OSD。
+    private static final int DVR_SRC_W = 1280, DVR_SRC_H = 720;
+    private static final float DVR_CONTENT_RATIO = 0.90f;
 
     private static final float HIDDEN_ALPHA = 0.004f;
     private static final int HIDDEN_W = 64, HIDDEN_H = 36;
@@ -81,9 +91,17 @@ public class CameraOverlay {
         volatile HandlerThread frameThread;
         volatile Handler frameHandler;
         volatile int outW, outH;
+        final Object processLock = new Object();  // 帧处理与关闭输出互斥，避免 close 时缓冲被卸载
         final Object frameLock = new Object();
         Bitmap frontBitmap;   // 已发布给显示/抓帧的最新帧
         Bitmap backBitmap;    // 解码线程正在写入的缓冲
+        volatile Bitmap dvrSrcBitmap;  // DVR RGBA 原始帧
+        volatile byte[] dvrRowBuf;
+        volatile ByteBuffer dvrPackedBuf;
+        volatile long lastFrameAt;     // DVR 收到帧的时间
+        final Rect dvrSrcRect = new Rect();
+        final Rect dvrDstRect = new Rect();
+        final Paint dvrPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
         final int[] bumpPixel = new int[1];
         final Paint capturePaint = new Paint(Paint.FILTER_BITMAP_FLAG);
         final Rect captureDst = new Rect();
@@ -135,9 +153,23 @@ public class CameraOverlay {
     private volatile boolean dismissed;
     private boolean healthScheduled;
 
+    private volatile String source;
+    private DvrStreamClient dvrClient;
+    private ExecutorService dvrExecutor;
+    private volatile int dvrToken;
+    private volatile int dvrActiveSide;
+    private volatile int dvrOwnerSide;
+    private volatile boolean dvrStarting;
+    private volatile boolean dvrReady;
+    private volatile long dvrStartAt;
+    private volatile long dvrTotalFrames;
+    private volatile int lastShownSide;
+
     public CameraOverlay(Context ctx, SharedPreferences sp) {
         this.ctx = ctx;
         this.sp = sp;
+        String src = sp.getString(PREF_SOURCE, SOURCE_PANORAMA);
+        this.source = SOURCE_BLIND.equals(src) ? SOURCE_BLIND : SOURCE_PANORAMA;
         this.wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
         android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
         try {
@@ -152,7 +184,29 @@ public class CameraOverlay {
         left.mirror = sp.getString("mirror_left", "h");
         right.mirror = sp.getString("mirror_right", "h");
         Log.i(TAG, "camera " + camW + "x" + camH + " at " + camX + "," + camY
-                + " mirror L=" + left.mirror + " R=" + right.mirror);
+                + " mirror L=" + left.mirror + " R=" + right.mirror
+                + " source=" + this.source);
+    }
+
+    private boolean isPanorama() {
+        return SOURCE_PANORAMA.equals(source);
+    }
+
+    public String getSource() {
+        return source;
+    }
+
+    /** 切换补盲来源：停止旧来源、移除两侧窗口，由调用方随后重新 preconnect。 */
+    public void setSource(final String src) {
+        final String norm = SOURCE_BLIND.equals(src) ? SOURCE_BLIND : SOURCE_PANORAMA;
+        h.post(() -> {
+            if (norm.equals(source)) return;
+            Log.i(TAG, "camera source " + source + " -> " + norm);
+            source = norm;
+            stopDvr(true);
+            removeWindow(left);
+            removeWindow(right);
+        });
     }
 
     public void reloadLayout() {
@@ -329,7 +383,6 @@ public class CameraOverlay {
             wm.addView(s.root, s.lp);
             s.added = true;
             ensureHealthCheck();
-            startPlayer(s, true);
             Log.i(TAG, "camera window added side=" + s.idx);
         } catch (Throwable t) {
             Log.e(TAG, "addWindow side=" + s.idx, t);
@@ -339,6 +392,9 @@ public class CameraOverlay {
     private void removeWindow(Side s) {
         final Q07RtspPlayer oldPlayer = s.player;
         s.player = null;
+        if (dvrActiveSide == s.idx || dvrOwnerSide == s.idx) {
+            stopDvr(true);
+        }
         s.added = false;
         s.visible = false;
         s.renderedFrames = 0;
@@ -375,14 +431,24 @@ public class CameraOverlay {
         }
         if (r != null) {
             try { r.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
-            try { r.close(); } catch (Throwable ignored) {}
         }
         if (ht != null) {
             try { ht.quitSafely(); } catch (Throwable ignored) {}
         }
-        synchronized (s.frameLock) {
-            s.frontBitmap = null;
-            s.backBitmap = null;
+        // 等当前正在处理的帧（尤其 copyPixelsFromBuffer）退出后再 close ImageReader，
+        // 否则底层 GraphicBuffer 会被提前 unmap，帧线程访问直接 SIGSEGV。
+        synchronized (s.processLock) {
+            if (r != null) {
+                try { r.close(); } catch (Throwable ignored) {}
+            }
+            synchronized (s.frameLock) {
+                s.frontBitmap = null;
+                s.backBitmap = null;
+                s.dvrSrcBitmap = null;
+            }
+            s.dvrRowBuf = null;
+            s.dvrPackedBuf = null;
+            s.lastFrameAt = 0;
         }
     }
 
@@ -443,6 +509,12 @@ public class CameraOverlay {
     }
 
     private void onImageAvailable(Side s, ImageReader reader) {
+        synchronized (s.processLock) {
+            handleImageAvailable(s, reader);
+        }
+    }
+
+    private void handleImageAvailable(Side s, ImageReader reader) {
         if (s.reader != reader) return;
         Image img = null;
         try {
@@ -502,6 +574,280 @@ public class CameraOverlay {
         } finally {
             try { img.close(); } catch (Throwable ignored) {}
         }
+    }
+
+    // ---------------------------------------------------------------- DVR 1007 输出
+
+    /** 创建 RGBA ImageReader 作为 DVR 1007 预览输出。 */
+    private Surface openDvrOutput(Side s) {
+        closeOutput(s);
+        if (!s.added || !isPanorama()) return null;
+        int srcW = DVR_SRC_W, srcH = DVR_SRC_H;
+        int cropH = Math.max(2, Math.round(srcH * DVR_CONTENT_RATIO));
+        int outW = Math.min(MAX_OUT_W, srcW);
+        int outH = Math.max(2, Math.round(cropH * (float) outW / srcW));
+        Bitmap front, back, src;
+        HandlerThread ht;
+        ImageReader reader;
+        try {
+            front = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+            back = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+            src = Bitmap.createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888);
+            ht = new HandlerThread("q07-dvr-frame-" + s.idx);
+            ht.start();
+            Handler fh = new Handler(ht.getLooper());
+            reader = ImageReader.newInstance(srcW, srcH, PixelFormat.RGBA_8888, 2);
+            final int fw = outW, fhgt = outH;
+            reader.setOnImageAvailableListener(r -> onDvrImageAvailable(s, r), fh);
+            synchronized (s.outputLock) {
+                if (!s.added || !isPanorama()) {
+                    closeResources(reader, ht);
+                    return null;
+                }
+                synchronized (s.frameLock) {
+                    s.outW = fw;
+                    s.outH = fhgt;
+                    s.frontBitmap = front;
+                    s.backBitmap = back;
+                    s.dvrSrcBitmap = src;
+                    s.renderedFrames = 0;
+                    s.lastFrameAt = 0;
+                }
+                s.reader = reader;
+                s.frameThread = ht;
+                s.frameHandler = fh;
+            }
+            Log.i(TAG, "camera dvr output side=" + s.idx + " src=" + srcW + "x" + srcH
+                    + " out=" + outW + "x" + outH + " cropH=" + cropH);
+            return reader.getSurface();
+        } catch (Throwable t) {
+            Log.e(TAG, "openDvrOutput side=" + s.idx + ": " + t);
+            return null;
+        }
+    }
+
+    private void onDvrImageAvailable(Side s, ImageReader reader) {
+        synchronized (s.processLock) {
+            handleDvrImageAvailable(s, reader);
+        }
+    }
+
+    private void handleDvrImageAvailable(Side s, ImageReader reader) {
+        if (s.reader != reader) return;
+        Image img;
+        try {
+            img = reader.acquireLatestImage();
+        } catch (Throwable t) {
+            return;
+        }
+        if (img == null) return;
+        try {
+            long now = System.currentTimeMillis();
+            s.lastFrameAt = now;
+            if (s.reader != reader || !s.added) return;
+            // 隐藏预连时也要把帧取走，避免 producer 被 BufferQueue 阻塞。
+            if (!needRender(s)) return;
+            Image.Plane[] planes = img.getPlanes();
+            if (planes == null || planes.length < 1) return;
+            Image.Plane p = planes[0];
+            ByteBuffer buf = p.getBuffer();
+            int iw = img.getWidth(), ih = img.getHeight();
+            int rowStride = p.getRowStride();
+            int pixelStride = p.getPixelStride();
+            if (pixelStride != 4) {
+                Log.w(TAG, "dvr unexpected pixelStride=" + pixelStride);
+                return;
+            }
+            Bitmap src;
+            synchronized (s.frameLock) {
+                src = s.dvrSrcBitmap;
+                if (src == null || s.reader != reader) return;
+                if (src.getWidth() != iw || src.getHeight() != ih) {
+                    src = Bitmap.createBitmap(iw, ih, Bitmap.Config.ARGB_8888);
+                    s.dvrSrcBitmap = src;
+                }
+            }
+            int rowBytes = iw * 4;
+            if (rowStride == rowBytes) {
+                buf.rewind();
+                src.copyPixelsFromBuffer(buf);
+            } else {
+                byte[] row = s.dvrRowBuf;
+                if (row == null || row.length < rowBytes) {
+                    row = new byte[rowBytes];
+                    s.dvrRowBuf = row;
+                }
+                ByteBuffer packed = s.dvrPackedBuf;
+                int need = rowBytes * ih;
+                if (packed == null || packed.capacity() < need) {
+                    packed = ByteBuffer.allocateDirect(need);
+                    s.dvrPackedBuf = packed;
+                }
+                packed.clear();
+                for (int y = 0; y < ih; y++) {
+                    buf.position(y * rowStride);
+                    buf.get(row, 0, rowBytes);
+                    packed.put(row, 0, rowBytes);
+                }
+                packed.position(0);
+                packed.limit(need);
+                src.copyPixelsFromBuffer(packed);
+            }
+            int cropH = Math.max(2, Math.min(ih, Math.round(ih * DVR_CONTENT_RATIO)));
+            Bitmap back;
+            int outW, outH;
+            synchronized (s.frameLock) {
+                if (s.reader != reader) return;
+                back = s.backBitmap;
+                if (back == null) return;
+                outW = s.outW;
+                outH = s.outH;
+            }
+            s.dvrSrcRect.set(0, 0, iw, cropH);
+            s.dvrDstRect.set(0, 0, outW, outH);
+            Canvas canvas = new Canvas(back);
+            canvas.drawBitmap(src, s.dvrSrcRect, s.dvrDstRect, s.dvrPaint);
+            // 触发 Bitmap generationId 变化，避免 HWUI 纹理缓存不更新。
+            try {
+                int[] one = s.bumpPixel;
+                one[0] = back.getPixel(0, 0);
+                back.setPixels(one, 0, 1, 0, 0, 1, 1);
+            } catch (Throwable ignored) {}
+            synchronized (s.frameLock) {
+                if (s.reader != reader || s.backBitmap == null) return;
+                Bitmap oldFront = s.frontBitmap;
+                s.frontBitmap = back;
+                s.backBitmap = oldFront;
+                s.renderedFrames++;
+            }
+            dvrTotalFrames++;
+            if (s.pendingShow || s.visible) {
+                final CameraView v = s.view;
+                if (v != null) {
+                    h.post(() -> {
+                        if (s.pendingShow) {
+                            applyShown(s);
+                        } else if (s.visible && s.view == v) {
+                            v.invalidate();
+                        }
+                    });
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "onDvrImage side=" + s.idx + ": " + t);
+        } finally {
+            try { img.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void runDvr(Runnable r) {
+        synchronized (this) {
+            if (dvrExecutor == null) {
+                dvrExecutor = Executors.newSingleThreadExecutor(t -> {
+                    Thread th = new Thread(t, "q07-dvr-ctl");
+                    th.setDaemon(true);
+                    return th;
+                });
+            }
+            dvrExecutor.execute(r);
+        }
+    }
+
+    private DvrStreamClient dvrClient() {
+        synchronized (this) {
+            if (dvrClient == null) dvrClient = new DvrStreamClient();
+            return dvrClient;
+        }
+    }
+
+    private void stopDvr(boolean sendStop) {
+        dvrToken++;
+        int owner = dvrOwnerSide;
+        dvrActiveSide = 0;
+        dvrOwnerSide = 0;
+        dvrStarting = false;
+        dvrReady = false;
+        if (owner != 0) {
+            Side old = side(owner);
+            closeOutput(old);
+            old.renderedFrames = 0;
+        }
+        if (sendStop) {
+            final DvrStreamClient client;
+            synchronized (this) { client = dvrClient; }
+            if (client != null) {
+                runDvr(() -> {
+                    try { client.stopPreview(); } catch (Throwable ignored) {}
+                });
+            }
+        }
+    }
+
+    private void startDvrSession(final Side s) {
+        stopDvr(true);
+        final int token = dvrToken;
+        dvrActiveSide = s.idx;
+        dvrOwnerSide = s.idx;
+        dvrStarting = true;
+        dvrReady = false;
+        dvrStartAt = System.currentTimeMillis();
+        s.renderedFrames = 0;
+        s.lastFrameAt = 0;
+        Log.i(TAG, "camera dvr start side=" + s.idx + " token=" + token);
+        runDvr(() -> {
+            try {
+                if (token != dvrToken || !s.added || !isPanorama()) return;
+                DvrStreamClient client = dvrClient();
+                Surface surface = openDvrOutput(s);
+                if (surface == null) {
+                    h.post(() -> failDvr(token, s, "output null"));
+                    return;
+                }
+                if (token != dvrToken || !s.added || !isPanorama()) {
+                    closeOutput(s);
+                    return;
+                }
+                int camType = s.idx == SIDE_LEFT
+                        ? DvrStreamClient.CAMERA_LEFT : DvrStreamClient.CAMERA_RIGHT;
+                boolean ok = client.openPreview(surface, camType);
+                if (!ok) {
+                    try { client.stopPreview(); } catch (Throwable ignored) {}
+                    closeOutput(s);
+                    h.post(() -> failDvr(token, s, "open failed"));
+                    return;
+                }
+                h.post(() -> {
+                    if (token != dvrToken) return;
+                    dvrStarting = false;
+                    dvrReady = true;
+                    dvrStartAt = System.currentTimeMillis();
+                    s.lastFrameAt = dvrStartAt;
+                    Log.i(TAG, "camera dvr opened side=" + s.idx + " cam=" + camType);
+                });
+            } catch (Throwable t) {
+                Log.e(TAG, "startDvr side=" + s.idx, t);
+                try { closeOutput(s); } catch (Throwable ignored) {}
+                h.post(() -> failDvr(token, s, String.valueOf(t)));
+            }
+        });
+    }
+
+    private void failDvr(int token, Side s, String why) {
+        if (token != dvrToken) return;
+        dvrStarting = false;
+        dvrReady = false;
+        Log.w(TAG, "camera dvr failed side=" + s.idx + " reason=" + why);
+    }
+
+    private void ensureDvrSide(Side s) {
+        if (!s.added) return;
+        if (dvrActiveSide == s.idx) {
+            if (dvrStarting) return;
+            if (dvrReady && s.reader != null) return;
+            startDvrSession(s);
+            return;
+        }
+        startDvrSession(s);
     }
 
     // ---------------------------------------------------------------- 播放器
@@ -569,7 +915,33 @@ public class CameraOverlay {
     }
 
     private void checkSideHealth(Side s, long now) {
-        if (!s.added || s.starting) return;
+        if (!s.added) return;
+        if (isPanorama()) {
+            if (dvrActiveSide != s.idx) return;
+            if (dvrStarting) {
+                if (now - dvrStartAt > 10000) {
+                    Log.w(TAG, "camera dvr start timeout side=" + s.idx + " -> retry");
+                    dvrStarting = false;
+                    startDvrSession(s);
+                }
+                return;
+            }
+            if (!dvrReady || s.reader == null) {
+                if (now - dvrStartAt > 1500) {
+                    Log.i(TAG, "camera dvr retry start side=" + s.idx);
+                    startDvrSession(s);
+                }
+                return;
+            }
+            long lf = s.lastFrameAt;
+            long silent = lf > 0 ? now - lf : now - dvrStartAt;
+            if (silent > 8000 && now - dvrStartAt > 4000) {
+                Log.w(TAG, "camera dvr stale side=" + s.idx + " silentMs=" + silent + " -> restart");
+                startDvrSession(s);
+            }
+            return;
+        }
+        if (s.starting) return;
         if (s.player == null) {
             if (now - s.lastStartAt > 1200) {
                 Log.i(TAG, "camera retry start side=" + s.idx);
@@ -674,6 +1046,10 @@ public class CameraOverlay {
 
     private void ensureSideStart(Side s) {
         addWindow(s);
+        if (isPanorama()) {
+            ensureDvrSide(s);
+            return;
+        }
         Q07RtspPlayer p = s.player;
         boolean dead = p == null || !p.isPlaying();
         boolean stale = false;
@@ -689,15 +1065,50 @@ public class CameraOverlay {
         }
     }
 
+    private int pickDvrPreconnectSide(int mask) {
+        if ((mask & SIDE_LEFT) == 0 && (mask & SIDE_RIGHT) == 0) return 0;
+        if ((mask & SIDE_LEFT) != 0 && (mask & SIDE_RIGHT) != 0) {
+            return lastShownSide == SIDE_RIGHT ? SIDE_RIGHT : SIDE_LEFT;
+        }
+        return (mask & SIDE_LEFT) != 0 ? SIDE_LEFT : SIDE_RIGHT;
+    }
+
     /** 预连 mask：SIDE_LEFT|SIDE_RIGHT。任何线程可调用。 */
     public void preconnect(final int mask) {
         preconnectMask = mask;
         h.post(() -> {
-            if ((mask & SIDE_LEFT) != 0) ensureSideStart(left); else if (left.added) removeWindow(left);
-            if ((mask & SIDE_RIGHT) != 0) ensureSideStart(right); else if (right.added) removeWindow(right);
-            if ((mask & SIDE_LEFT) != 0 && !left.visible) applyHidden(left);
-            if ((mask & SIDE_RIGHT) != 0 && !right.visible) applyHidden(right);
-            Log.i(TAG, "preconnect mask=" + mask);
+            if (isPanorama()) {
+                if ((mask & SIDE_LEFT) != 0) {
+                    addWindow(left);
+                    if (!left.visible) applyHidden(left);
+                } else if (left.added) {
+                    removeWindow(left);
+                }
+                if ((mask & SIDE_RIGHT) != 0) {
+                    addWindow(right);
+                    if (!right.visible) applyHidden(right);
+                } else if (right.added) {
+                    removeWindow(right);
+                }
+                int active = 0;
+                if (left.visible || left.captureActive) active = SIDE_LEFT;
+                else if (right.visible || right.captureActive) active = SIDE_RIGHT;
+                if (active != 0) {
+                    if ((mask & active) != 0) ensureDvrSide(side(active));
+                    else stopDvr(true);
+                } else {
+                    int pre = pickDvrPreconnectSide(mask);
+                    if (pre != 0) ensureDvrSide(side(pre));
+                    else stopDvr(true);
+                }
+            } else {
+                if (dvrActiveSide != 0 || dvrOwnerSide != 0) stopDvr(true);
+                if ((mask & SIDE_LEFT) != 0) ensureSideStart(left); else if (left.added) removeWindow(left);
+                if ((mask & SIDE_RIGHT) != 0) ensureSideStart(right); else if (right.added) removeWindow(right);
+                if ((mask & SIDE_LEFT) != 0 && !left.visible) applyHidden(left);
+                if ((mask & SIDE_RIGHT) != 0 && !right.visible) applyHidden(right);
+            }
+            Log.i(TAG, "preconnect mask=" + mask + " source=" + source);
         });
     }
 
@@ -711,10 +1122,13 @@ public class CameraOverlay {
         dismissed = false;
         Side s = side(side);
         Side o = side(side == SIDE_LEFT ? SIDE_RIGHT : SIDE_LEFT);
+        lastShownSide = side;
         ensureSideStart(s);
         if (o.added) applyHidden(o);
         if (s.pendingShow) return;   // 已在等首帧
-        if (s.player == null || !s.player.isPlaying()) {
+        if (isPanorama()) {
+            if (!dvrReady || s.reader == null) s.renderedFrames = 0;
+        } else if (s.player == null || !s.player.isPlaying()) {
             s.renderedFrames = 0;
         }
         if (s.visible) {
@@ -754,6 +1168,7 @@ public class CameraOverlay {
     public boolean isDismissed() { return dismissed; }
 
     public long frames() {
+        if (isPanorama()) return dvrTotalFrames;
         long a = left.player == null ? -1 : left.player.frames();
         long b = right.player == null ? -1 : right.player.frames();
         return Math.max(a, b);

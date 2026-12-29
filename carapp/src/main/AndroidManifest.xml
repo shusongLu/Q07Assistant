@@ -50,10 +50,28 @@
         <activity
             android:name="com.lushu.q07shell.CameraListActivity"
             android:exported="false"
+            android:launchMode="singleTop"
             android:label="@string/camera_viewer_title"
             android:screenOrientation="sensorLandscape"
             android:configChanges="screenSize|orientation|keyboardHidden|uiMode"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+        <activity
+            android:name="com.lushu.q07shell.FacePocActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="screenSize|orientation|keyboardHidden|uiMode"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+        <!-- 开发调试入口：adb broadcast 直接开页面/触发按钮 -->
+        <receiver
+            android:name="com.lushu.q07shell.DebugReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.lushu.q07shell.DEBUG" />
+            </intent-filter>
+        </receiver>
 
         <!-- 壳内嵌版：插件本体打包在 assets/plugin.dex + soa*.dex + api-model.json -->
         <service

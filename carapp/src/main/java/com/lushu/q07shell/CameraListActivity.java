@@ -2,7 +2,9 @@ package com.lushu.q07shell;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.SurfaceTexture;
 import android.graphics.drawable.GradientDrawable;
@@ -27,6 +29,7 @@ import android.view.View;
 import android.view.Window;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -48,6 +51,7 @@ public class CameraListActivity extends Activity {
 
     private static final String TAG = "Q07CameraList";
     private static final int REQ_CAMERA = 4102;
+    private static CameraListActivity current;
 
     private static final int BG = 0xFF111315;
     private static final int CARD = 0xFF1D2023;
@@ -74,17 +78,18 @@ public class CameraListActivity extends Activity {
     private Size previewSize;
     private Q07RtspPlayer rtspPlayer;
     private Surface rtspSurface;
-    private EvsClient evsClient;
-    private EvsClient dvrClient;
-    private Surface evsSurface;
-    private Surface dvrSurface;
-    private boolean evsActive;
-    private int currentEvsId = -1;
     private SurfaceView rawView;
     private boolean rawReady;
     private boolean rawActive;
     private String rawPath;
     private String rawLabel;
+    private ImageView avmRawView;
+    private boolean avmRawActive;
+    private int avmRawIndex = -1;
+    private AvmRawSource avmRawSource;
+    private final java.util.concurrent.atomic.AtomicBoolean avmRawUiBusy =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final String[] AVM_RAW_NAMES = {"前", "后", "左", "右"};
 
     private String selectedId;
     private String openingId;
@@ -92,10 +97,16 @@ public class CameraListActivity extends Activity {
     private String initialId;
     private boolean surfaceReady;
     private boolean resumed;
+    private String pendingRtsp;
+
+    static CameraListActivity current() {
+        return current;
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        current = this;
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
@@ -109,13 +120,63 @@ public class CameraListActivity extends Activity {
         cameraThread.start();
         cameraHandler = new Handler(cameraThread.getLooper());
         cameraManager = (CameraManager) getSystemService(CAMERA_SERVICE);
-        evsClient = new EvsClient(this, false);
-        dvrClient = new EvsClient(this, true);
 
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
         } else {
             loadCameras();
+        }
+        applyDebugIntent(getIntent(), false);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        applyDebugIntent(intent, true);
+    }
+
+    /** adb DebugReceiver 直达：raw / v4l2 / rtsp / camera */
+    private void applyDebugIntent(Intent it, boolean direct) {
+        if (it == null) return;
+        try {
+            if (it.hasExtra("raw")) {
+                int idx = parseIndex(it, "raw", -1);
+                if (idx >= 0 && idx < AVM_RAW_NAMES.length) {
+                    selectAvmRaw(idx, AVM_RAW_NAMES[idx] + "视角（原始鱼眼）");
+                }
+            } else if (it.hasExtra("v4l2")) {
+                String path = it.getStringExtra("v4l2");
+                if (path != null) selectV4l2(path, path);
+            } else if (it.hasExtra("camera")) {
+                String id = it.getStringExtra("camera");
+                if (id != null) {
+                    if (direct && cameras.containsKey(id)) {
+                        selectedId = null;
+                        selectCamera(id);
+                    } else {
+                        initialId = id;
+                    }
+                }
+            } else if (it.hasExtra("rtsp")) {
+                String side = it.getStringExtra("rtsp");
+                boolean left = side == null || !side.toLowerCase().contains("right");
+                if (surfaceReady) selectRtsp(left); else pendingRtsp = left ? "left" : "right";
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "applyDebugIntent: " + t);
+        }
+    }
+
+    private static int parseIndex(Intent it, String key, int def) {
+        try {
+            return it.getIntExtra(key, def);
+        } catch (Throwable ignored) {
+            try {
+                return Integer.parseInt(String.valueOf(it.getStringExtra(key)));
+            } catch (Throwable ignored2) {
+                return def;
+            }
         }
     }
 
@@ -140,6 +201,7 @@ public class CameraListActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (current == this) current = null;
         closeCamera();
         if (cameraThread != null) {
             cameraThread.quitSafely();
@@ -175,6 +237,7 @@ public class CameraListActivity extends Activity {
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
         Button back = new Button(this);
         back.setText("返回");
+        back.setContentDescription("dbg:back");
         back.setAllCaps(false);
         back.setTextColor(TEXT);
         back.setTextSize(14);
@@ -198,6 +261,11 @@ public class CameraListActivity extends Activity {
         rawView = new SurfaceView(this);
         rawView.setVisibility(View.GONE);
         previewBox.addView(rawView, new FrameLayout.LayoutParams(-1, -1));
+        avmRawView = new ImageView(this);
+        avmRawView.setVisibility(View.GONE);
+        avmRawView.setBackgroundColor(Color.BLACK);
+        avmRawView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        previewBox.addView(avmRawView, new FrameLayout.LayoutParams(-1, -1));
         rawView.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(SurfaceHolder holder) {
@@ -246,7 +314,11 @@ public class CameraListActivity extends Activity {
             @Override
             public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
                 surfaceReady = true;
-                if (pendingId != null) {
+                if (pendingRtsp != null) {
+                    String side = pendingRtsp;
+                    pendingRtsp = null;
+                    selectRtsp(!"right".equals(side));
+                } else if (pendingId != null) {
                     String id = pendingId;
                     pendingId = null;
                     selectCamera(id);
@@ -262,7 +334,7 @@ public class CameraListActivity extends Activity {
             @Override
             public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
                 surfaceReady = false;
-                if (!rawActive) {
+                if (!rawActive && !avmRawActive) {
                     closeCamera();
                 }
                 return true;
@@ -284,24 +356,11 @@ public class CameraListActivity extends Activity {
                 CameraCharacteristics characteristics = cameraManager.getCameraCharacteristics(id);
                 cameras.put(id, characteristics);
             }
-            // 全景影像的环视 4 路走 LiveEvsManager 的 EVS 消息。
-            addSection("环视摄像头（全景影像 EVS 0/1/2/3）");
-            addEvsCard(0, "前视角（EVS 0）");
-            addEvsCard(1, "后视角（EVS 1）");
-            addEvsCard(2, "左视角（EVS 2）");
-            addEvsCard(3, "右视角（EVS 3）");
-            addSection("EVS 原始四路（Camera2 4/5/6/7）");
-            for (String id : new String[]{"4", "5", "6", "7"}) {
-                if (!cameras.containsKey(id)) cameras.put(id, null);
-                addCameraCard(id, cameras.get(id));
-            }
-            addSection("行车记录仪视角（DVR 0/1/2/3/4/5）");
-            addDvrCard(0, "前视角（DVR 0）");
-            addDvrCard(1, "后视角（DVR 1）");
-            addDvrCard(2, "左视角（DVR 2）");
-            addDvrCard(3, "右视角（DVR 3）");
-            addDvrCard(4, "组合视角（DVR 4）");
-            addDvrCard(5, "360 视角（DVR 5）");
+            addSection("AVM 原始鱼眼四路（caevscore · 实时）");
+            addAvmRawCard(0, "前视角（原始鱼眼）");
+            addAvmRawCard(1, "后视角（原始鱼眼）");
+            addAvmRawCard(2, "左视角（原始鱼眼）");
+            addAvmRawCard(3, "右视角（原始鱼眼）");
             addSection("公开 Camera2（0/1/2/3）");
             for (String id : new String[]{"0", "1", "2", "3"}) {
                 CameraCharacteristics c = cameras.get(id);
@@ -372,6 +431,7 @@ public class CameraListActivity extends Activity {
 
         Button view = new Button(this);
         view.setText("查看这一路");
+        view.setContentDescription("dbg:cam-" + id);
         view.setAllCaps(false);
         view.setTextColor(TEXT);
         view.setTextSize(14);
@@ -383,7 +443,7 @@ public class CameraListActivity extends Activity {
         cameraList.addView(card);
     }
 
-    private void addDvrCard(int cameraType, String label) {
+    private void addAvmRawCard(int splitIndex, String label) {
         LinearLayout card = card();
         TextView title = new TextView(this);
         title.setText(label);
@@ -393,49 +453,22 @@ public class CameraListActivity extends Activity {
         card.addView(title);
 
         TextView info = new TextView(this);
-        info.setText("行车记录仪 cameraType " + cameraType + " · 1007 消息");
+        info.setText("caevscore 原始鱼眼 · 1920×1440 YUYV · 不去畸变/不拼接");
         info.setTextColor(SUB);
         info.setTextSize(13);
         info.setPadding(0, dp(4), 0, dp(8));
         card.addView(info);
 
         Button view = new Button(this);
-        view.setText("查看这一路");
+        view.setText("实时查看原始画面");
+        view.setContentDescription("dbg:avm-raw-" + splitIndex);
         view.setAllCaps(false);
         view.setTextColor(TEXT);
         view.setTextSize(14);
         view.setBackground(round(0xFF315782));
-        view.setOnClickListener(v -> selectDvr(cameraType));
+        view.setOnClickListener(v -> selectAvmRaw(splitIndex, label));
         card.addView(view, new LinearLayout.LayoutParams(-1, dp(46)));
-        card.setOnClickListener(v -> selectDvr(cameraType));
-        cameraList.addView(card);
-    }
-
-    private void addEvsCard(int evsCameraId, String label) {
-        LinearLayout card = card();
-        TextView title = new TextView(this);
-        title.setText(label);
-        title.setTextColor(TEXT);
-        title.setTextSize(17);
-        title.setTypeface(null, android.graphics.Typeface.BOLD);
-        card.addView(title);
-
-        TextView info = new TextView(this);
-        info.setText("全景影像 EVS cameraId " + evsCameraId + " · 2021 消息");
-        info.setTextColor(SUB);
-        info.setTextSize(13);
-        info.setPadding(0, dp(4), 0, dp(8));
-        card.addView(info);
-
-        Button view = new Button(this);
-        view.setText("查看这一路");
-        view.setAllCaps(false);
-        view.setTextColor(TEXT);
-        view.setTextSize(14);
-        view.setBackground(round(0xFF315782));
-        view.setOnClickListener(v -> selectEvs(evsCameraId));
-        card.addView(view, new LinearLayout.LayoutParams(-1, dp(46)));
-        card.setOnClickListener(v -> selectEvs(evsCameraId));
+        card.setOnClickListener(v -> selectAvmRaw(splitIndex, label));
         cameraList.addView(card);
     }
 
@@ -482,6 +515,7 @@ public class CameraListActivity extends Activity {
 
         Button view = new Button(this);
         view.setText("查看这一路");
+        view.setContentDescription("dbg:rtsp-" + (left ? "left" : "right"));
         view.setAllCaps(false);
         view.setTextColor(TEXT);
         view.setTextSize(14);
@@ -510,6 +544,7 @@ public class CameraListActivity extends Activity {
 
         Button view = new Button(this);
         view.setText("查看这一路");
+        view.setContentDescription("dbg:v4l2-" + path);
         view.setAllCaps(false);
         view.setTextColor(TEXT);
         view.setTextSize(14);
@@ -524,17 +559,100 @@ public class CameraListActivity extends Activity {
         addSection("映射说明");
         LinearLayout card = card();
         TextView t1 = new TextView(this);
-        t1.setText("全景影像环视 → EVS 0 前 / 1 后 / 2 左 / 3 右\n行车记录仪 → DVR 0 前 / 1 后 / 2 左 / 3 右 / 4 组合 / 5 360\n公开 Camera2 → 0 / 1 / 2 / 3\nDMS → 8 / 9\n左右侧 → RTSP /lt、/rt");
+        t1.setText("AVM 原始四路 → caevscore mdbg 实时导出（前/后/左/右，原始鱼眼）\n公开 Camera2 → 0 / 1 / 2 / 3\nDMS → 8 / 9\n左右侧 → RTSP /lt、/rt");
         t1.setTextColor(TEXT);
         t1.setTextSize(14);
         card.addView(t1);
         TextView t2 = new TextView(this);
-        t2.setText("EVS：ca.evs.native.service，2021 带 Surface + EVS cameraId，2023 切视角，2022 停止。DVR：ca.evs.app.service，1007 带 Surface + cameraType，1008 停止。");
+        t2.setText("AVM 原始四路为 1920×1440 YUYV 鱼眼帧，不去畸变、不拼接；仅当前查看的一路写入预览缓存。");
         t2.setTextColor(SUB);
         t2.setTextSize(13);
         t2.setPadding(0, dp(6), 0, 0);
         card.addView(t2);
         cameraList.addView(card);
+    }
+
+    private void selectAvmRaw(int index, String label) {
+        if (avmRawActive) {
+            avmRawIndex = index;
+            if (avmRawSource != null) avmRawSource.setIndex(index);
+            setStatus("AVM 原始鱼眼 · " + label + "（实时）");
+            return;
+        }
+        closeCamera();
+        selectedId = null;
+        avmRawActive = true;
+        avmRawIndex = index;
+        if (previewView != null) previewView.setVisibility(View.GONE);
+        if (rawView != null) rawView.setVisibility(View.GONE);
+        if (avmRawView != null) {
+            avmRawView.setImageDrawable(null);
+            avmRawView.setVisibility(View.VISIBLE);
+        }
+        if (avmRawSource == null) avmRawSource = new AvmRawSource(this);
+        setStatus("准备 AVM 原始鱼眼 · " + label + "…");
+        avmRawSource.start(index, new AvmRawSource.Listener() {
+            @Override
+            public void onStatus(String msg) {
+                runOnUiThread(() -> {
+                    if (!avmRawActive) return;
+                    if (statusView != null) statusView.setText(msg);
+                });
+            }
+
+            @Override
+            public void onError(String msg) {
+                runOnUiThread(() -> {
+                    if (!avmRawActive) return;
+                    setStatus(msg);
+                });
+            }
+
+            @Override
+            public void onFrame(Bitmap bmp, int idx, float fps) {
+                // UI 线程还没画完上一帧时直接丢掉新帧，避免队列堆积造成 lag
+                if (!avmRawUiBusy.compareAndSet(false, true)) return;
+                runOnUiThread(() -> {
+                    try {
+                        if (!avmRawActive || avmRawView == null) return;
+                        if (avmRawView.getVisibility() != View.VISIBLE) {
+                            avmRawView.setVisibility(View.VISIBLE);
+                        }
+                        avmRawView.setImageBitmap(bmp);
+                    } finally {
+                        avmRawUiBusy.set(false);
+                    }
+                });
+            }
+
+            @Override
+            public void onInfo(int idx, float fps) {
+                runOnUiThread(() -> {
+                    if (!avmRawActive) return;
+                    String n = idx >= 0 && idx < AVM_RAW_NAMES.length ? AVM_RAW_NAMES[idx] : String.valueOf(idx);
+                    if (statusView != null) {
+                        statusView.setText(String.format(java.util.Locale.US,
+                                "AVM 原始鱼眼 · %s · %.1f fps · 1920×1440 YUYV", n, fps));
+                    }
+                });
+            }
+        });
+    }
+
+    private void closeAvmRaw() {
+        avmRawActive = false;
+        avmRawIndex = -1;
+        avmRawUiBusy.set(false);
+        if (avmRawSource != null) {
+            try {
+                avmRawSource.stop();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (avmRawView != null) {
+            avmRawView.setVisibility(View.GONE);
+            avmRawView.setImageDrawable(null);
+        }
     }
 
     private void selectV4l2(String path, String label) {
@@ -634,58 +752,6 @@ public class CameraListActivity extends Activity {
                 setStatus((left ? "左侧" : "右侧") + "摄像头连接失败：" + friendlyError(t));
             }
         }, "Q07RtspPreview").start();
-    }
-
-    private void selectEvs(int evsCameraId) {
-        if (evsActive && evsSurface != null) {
-            currentEvsId = evsCameraId;
-            setStatus("EVS 2023 切视角 " + evsCameraId + "…");
-            new Thread(() -> {
-                boolean ok = evsClient != null && evsClient.switchView(evsCameraId);
-                setStatus(ok ? "EVS 视角 " + evsCameraId + " 已切换"
-                        : "EVS 视角 " + evsCameraId + " 切换失败");
-            }, "Q07EvsSwitch").start();
-            return;
-        }
-        closeCamera();
-        selectedId = null;
-        SurfaceTexture texture = previewView.getSurfaceTexture();
-        if (texture == null) {
-            setStatus("预览窗口尚未就绪");
-            return;
-        }
-        final int evsW = 1920, evsH = 1442;
-        applyPreviewLayout(new Size(evsW, evsH));
-        texture.setDefaultBufferSize(evsW, evsH);
-        final Surface surface = new Surface(texture);
-        evsSurface = surface;
-        evsActive = true;
-        currentEvsId = evsCameraId;
-        setStatus("正在打开全景影像 EVS 环视 " + evsCameraId + "…");
-        new Thread(() -> {
-            boolean ok = evsClient != null && evsClient.open(surface, evsCameraId, evsW, evsH);
-            if (!ok) evsActive = false;
-            setStatus(ok ? "EVS 环视 " + evsCameraId + " 已打开" : "EVS 环视 " + evsCameraId + " 打开失败");
-        }, "Q07EvsPreview").start();
-    }
-
-    private void selectDvr(int cameraType) {
-        closeCamera();
-        selectedId = null;
-        SurfaceTexture texture = previewView.getSurfaceTexture();
-        if (texture == null) {
-            setStatus("预览窗口尚未就绪");
-            return;
-        }
-        applyPreviewLayout(new Size(1280, 720));
-        texture.setDefaultBufferSize(1280, 720);
-        final Surface surface = new Surface(texture);
-        dvrSurface = surface;
-        setStatus("正在打开行车记录仪视角 " + cameraType + "…");
-        new Thread(() -> {
-            boolean ok = dvrClient != null && dvrClient.openDvr(surface, cameraType);
-            setStatus(ok ? "行车记录仪视角 " + cameraType + " 已打开" : "行车记录仪视角 " + cameraType + " 打开失败");
-        }, "Q07DvrPreview").start();
     }
 
     private final CameraDevice.StateCallback cameraStateCallback =
@@ -842,37 +908,8 @@ public class CameraListActivity extends Activity {
         }
         openingId = null;
         closeRtsp();
-        closeEvs();
         closeV4l2();
-    }
-
-    private void closeEvs() {
-        evsActive = false;
-        currentEvsId = -1;
-        final Surface evs = evsSurface;
-        evsSurface = null;
-        if (evs != null) {
-            try {
-                if (evsClient != null) evsClient.closeLive();
-            } catch (Throwable ignored) {
-            }
-            try {
-                evs.release();
-            } catch (Throwable ignored) {
-            }
-        }
-        final Surface dvr = dvrSurface;
-        dvrSurface = null;
-        if (dvr != null) {
-            try {
-                if (dvrClient != null) dvrClient.stopDvr();
-            } catch (Throwable ignored) {
-            }
-            try {
-                dvr.release();
-            } catch (Throwable ignored) {
-            }
-        }
+        closeAvmRaw();
     }
 
     private void closeRtsp() {
